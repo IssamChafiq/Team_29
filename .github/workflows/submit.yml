@@ -47,7 +47,7 @@ jobs:
       - name: Check your team key is filled in
         run: |
           case "$HABS_KEY" in
-            ""|0b0ad5e5-20e0-459a-886c-fcdb5991249a)
+            ""|PASTE-YOUR-TEAM-KEY-HERE)
               echo "::error title=No team key::Open .github/workflows/submit.yml and put the line HABS sent you on the HABS_KEY line."
               exit 1 ;;
           esac
