@@ -3,3 +3,6 @@ out/
 .venv/
 __pycache__/
 *.pyc
+.DS_Store
+P00*
+*.csv
