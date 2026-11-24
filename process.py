@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "starting_notebooks"))
 from bdf_loader import load_bdf  # noqa: E402
 
 # Paramètres de contrôle (augmenter MAX_PARTICIPANTS sur GPU, ex: 100 ou None pour tout)
-MAX_PARTICIPANTS = 50
+MAX_PARTICIPANTS = None
 USE_PREPROCESSED = True  # Utilise PREPROCESSED pour éviter de refaire l'ICA
 TRIAL_DURATION_S = 10.0  # Durée standard d'une vidéo dans HABS
 WINDOW_S = 2.0           # Fenêtres de 2s (5 fenêtres par vidéo de 10s)
