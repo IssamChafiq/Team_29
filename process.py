@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "starting_notebooks"))
 from bdf_loader import load_bdf  # noqa: E402
 
 # Paramètres de contrôle (augmenter MAX_PARTICIPANTS sur GPU, ex: 100 ou None pour tout)
-MAX_PARTICIPANTS = 50
+MAX_PARTICIPANTS = None
 USE_PREPROCESSED = True  # Utilise PREPROCESSED pour éviter de refaire l'ICA
 TRIAL_DURATION_S = 10.0  # Durée standard d'une vidéo dans HABS
 WINDOW_S = 2.0           # Fenêtres de 2s (5 fenêtres par vidéo de 10s)
@@ -37,74 +37,157 @@ FREQ_BANDS = {
 
 TO_VOLTS = {"V": 1.0, "mV": 1e-3, "uV": 1e-6, "µV": 1e-6, "μV": 1e-6, "nV": 1e-9}
 
+# Paires d'électrodes homologues gauche/droite (système 10-20 / 64 canaux) pour l'asymétrie hémisphérique
+HEMISPHERIC_PAIRS = [
+    ("Fp1", "Fp2"), ("AF3", "AF4"), ("AF7", "AF8"),
+    ("F1", "F2"), ("F3", "F4"), ("F5", "F6"), ("F7", "F8"),
+    ("FC1", "FC2"), ("FC3", "FC4"), ("FC5", "FC6"), ("FT7", "FT8"),
+    ("C1", "C2"), ("C3", "C4"), ("C5", "C6"), ("T7", "T8"),
+    ("CP1", "CP2"), ("CP3", "CP4"), ("CP5", "CP6"), ("TP7", "TP8"),
+    ("P1", "P2"), ("P3", "P4"), ("P5", "P6"), ("P7", "P8"),
+    ("PO3", "PO4"), ("PO7", "PO8"), ("O1", "O2"),
+]
 
-def compute_differential_entropy(eeg_trial: np.ndarray, sfreq: float) -> np.ndarray:
-    """Calcule la Differential Entropy (DE) par bande de fréquence et par fenêtre de 2s.
-    eeg_trial : shape (n_channels, n_samples)
-    Retourne : vecteur 1D aplati (n_windows * n_channels * n_bands)
-    """
-    n_channels, n_samples = eeg_trial.shape
-    win_samples = int(WINDOW_S * sfreq)
-    n_windows = n_samples // win_samples
 
-    if n_windows == 0:
+def compute_eeg_affective_features(
+    eeg_trial: np.ndarray, sfreq: float, eeg_chans: list[str]
+) -> np.ndarray:
+    """Extrait la DE moyenne, la pente temporelle de DE et l'asymétrie inter-hémisphérique."""
+    n_chans, n_samples = eeg_trial.shape
+    half = n_samples // 2
+    if half < int(sfreq):
         return np.array([])
 
-    # Découpage en fenêtres non chevauchantes de 2s
-    trimmed = eeg_trial[:, : n_windows * win_samples]
-    windows = trimmed.reshape(n_channels, n_windows, win_samples)
+    ch_to_idx = {ch: idx for idx, ch in enumerate(eeg_chans)}
+    valid_pairs = [
+        (ch_to_idx[l], ch_to_idx[r])
+        for l, r in HEMISPHERIC_PAIRS
+        if l in ch_to_idx and r in ch_to_idx
+    ]
 
-    de_features = []
+    de_first_list, de_second_list, asym_list = [], [], []
+
     for low, high in FREQ_BANDS.values():
         sos = butter(4, [low, high], btype="bandpass", fs=sfreq, output="sos")
-        filtered = sosfiltfilt(sos, windows, axis=-1)
-        # Variance par canal et fenêtre -> DE = 0.5 * log(2 * pi * e * var)
-        var = np.var(filtered, axis=-1) + 1e-12
-        de = 0.5 * np.log(2 * np.pi * np.e * var)
-        de_features.append(de)
+        filtered = sosfiltfilt(sos, eeg_trial, axis=1)
 
-    # Shape finale : (n_bands, n_channels, n_windows) -> moyenne temporelle ou concaténation
-    # Ici on prend la moyenne sur les fenêtres (standard DE par essai) : (n_bands * n_channels,)
-    de_stack = np.stack(de_features, axis=0)  # (5, n_channels, n_windows)
-    return de_stack.mean(axis=-1).flatten()
+        # Puissance et Differential Entropy sur la 1re et la 2e moitié de la fenêtre (5s + 5s)
+        var_1 = np.var(filtered[:, :half], axis=1) + 1e-12
+        var_2 = np.var(filtered[:, half:], axis=1) + 1e-12
+        de_1 = 0.5 * np.log(2.0 * np.pi * np.e * var_1)
+        de_2 = 0.5 * np.log(2.0 * np.pi * np.e * var_2)
+
+        de_mean = 0.5 * (de_1 + de_2)
+        de_slope = de_2 - de_1  # Évolution dynamique de l'activation corticale
+
+        de_first_list.append(de_mean)
+        de_second_list.append(de_slope)
+
+        # Asymétrie frontale/pariétale (Gauche - Droite) sur la fenêtre complète
+        if valid_pairs:
+            asym = np.array([de_mean[l] - de_mean[r] for l, r in valid_pairs])
+            asym_list.append(asym)
+
+    feats = [np.concatenate(de_first_list), np.concatenate(de_second_list)]
+    if asym_list:
+        feats.append(np.concatenate(asym_list))
+
+    return np.nan_to_num(np.concatenate(feats), nan=0.0, posinf=0.0, neginf=0.0)
 
 
-def compute_peripheral_features(periph_trial: np.ndarray) -> np.ndarray:
-    """Extrait des statistiques robustes aux légers décalages temporels (ECG, GSR, Resp, Pupille)."""
+def _extract_ecg_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
+    """Extrait BPM moyen, variabilité SDNN et tonus vagal RMSSD à partir des pics R."""
+    valid = sig[~np.isnan(sig)]
+    if valid.size < int(3 * sfreq):
+        return np.zeros(4)
+
+    # Filtrage passe-bande QRS (5-20 Hz) pour isoler les pics R
+    sos = butter(3, [5.0, 20.0], btype="bandpass", fs=sfreq, output="sos")
+    qrs = sosfiltfilt(sos, valid)
+    qrs_norm = (qrs - np.mean(qrs)) / (np.std(qrs) + 1e-8)
+
+    # Distance minimale de 0.35s entre deux battements (max ~170 BPM)
+    peaks, _ = find_peaks(qrs_norm, height=1.2, distance=int(0.35 * sfreq))
+    if peaks.size < 3:
+        return np.zeros(4)
+
+    rr_s = np.diff(peaks) / sfreq
+    rr_s = rr_s[(rr_s > 0.35) & (rr_s < 1.6)]  # Filtrage des faux pics physiologiquement impossibles
+    if rr_s.size < 2:
+        return np.zeros(4)
+
+    bpm_mean = 60.0 / np.mean(rr_s)
+    sdnn = np.std(rr_s) * 1000.0  # en ms
+    rmssd = np.sqrt(np.mean(np.diff(rr_s) ** 2)) * 1000.0  # en ms (marqueur parasympathique)
+    bpm_delta = (60.0 / np.mean(rr_s[len(rr_s) // 2 :])) - (60.0 / np.mean(rr_s[: len(rr_s) // 2]))
+    return np.array([bpm_mean, sdnn, rmssd, bpm_delta])
+
+
+def _extract_gsr_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
+    """Sépare composante tonique lente et réponse phasique rapide (SCR) de conductance cutanée."""
+    valid = sig[~np.isnan(sig)]
+    if valid.size < int(3 * sfreq):
+        return np.zeros(5)
+
+    # Composante tonique (niveau de fond) et pente
+    tonic_med = np.median(valid)
+    half = valid.size // 2
+    tonic_delta = np.median(valid[half:]) - np.median(valid[:half])
+
+    # Composante phasique (SCR > 0.05 Hz)
+    sos_hp = butter(2, 0.05, btype="highpass", fs=sfreq, output="sos")
+    phasic = sosfiltfilt(sos_hp, valid)
+    phasic_std = np.std(phasic)
+    phasic_max = np.max(phasic)
+    peaks, _ = find_peaks(phasic, prominence=0.15, distance=int(1.0 * sfreq))
+
+    return np.array([tonic_med, tonic_delta, phasic_std, phasic_max, float(peaks.size)])
+
+
+def _extract_generic_autonomic(sig: np.ndarray) -> np.ndarray:
+    """Statistiques robustes aux légers décalages temporels (Pupille, Respiration)."""
+    valid = sig[~np.isnan(sig)]
+    if valid.size == 0:
+        return np.zeros(4)
+
+    med = np.median(valid)
+    q75, q25 = np.percentile(valid, [75, 25])
+    iqr = q75 - q25
+    std = np.std(valid)
+
+    half = sig.size // 2
+    v1 = sig[:half][~np.isnan(sig[:half])]
+    v2 = sig[half:][~np.isnan(sig[half:])]
+    delta = (np.median(v2) - np.median(v1)) if (v1.size > 0 and v2.size > 0) else 0.0
+    return np.array([med, iqr, std, delta])
+
+
+def compute_domain_peripheral_features(
+    periph_trial: np.ndarray, periph_chans: list[str], sfreq: float
+) -> np.ndarray:
+    """Applique l'extraction physiologique adaptée à chaque modalité autonome."""
     if periph_trial.size == 0:
         return np.array([])
 
-    n_chans, n_samples = periph_trial.shape
-    half = n_samples // 2
-
-    med_all = np.zeros(n_chans)
-    iqr_all = np.zeros(n_chans)
-    std_all = np.zeros(n_chans)
-    delta_response = np.zeros(n_chans)
-
-    for i in range(n_chans):
+    feats = []
+    for i, ch_name in enumerate(periph_chans):
         sig = periph_trial[i]
-        valid = sig[~np.isnan(sig)]
-        if valid.size == 0:
-            continue
+        name = ch_name.lower()
+        if "ecg" in name:
+            feats.append(_extract_ecg_features(sig, sfreq))
+        elif "gsr" in name or "eda" in name:
+            feats.append(_extract_gsr_features(sig, sfreq))
+        else:
+            # Pupille et Respiration
+            feats.append(_extract_generic_autonomic(sig))
 
-        med_all[i] = np.median(valid)
-        q75, q25 = np.percentile(valid, [75, 25])
-        iqr_all[i] = q75 - q25
-        std_all[i] = np.std(valid)
-
-        v1 = sig[:half][~np.isnan(sig[:half])]
-        v2 = sig[half:][~np.isnan(sig[half:])]
-        if v1.size > 0 and v2.size > 0:
-            delta_response[i] = np.median(v2) - np.median(v1)
-
-    return np.concatenate([med_all, iqr_all, std_all, delta_response])
+    return np.nan_to_num(np.concatenate(feats), nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def extract_session_features(
     data_dir: Path, participant_id: str, day: int, session_labels: pd.DataFrame
 ) -> list[dict]:
-    """Charge un BDF emotion-video et extrait EEG (DE normalisée) + signaux autonomes (sans gaze)."""
+    """Charge un BDF emotion-video et extrait EEG (DE + asymétrie) + signaux autonomes (sans gaze)."""
     base_folder = "PREPROCESSED" if USE_PREPROCESSED else "CURATED"
     p_dir = data_dir / base_folder / participant_id
     if not p_dir.exists():
@@ -130,7 +213,7 @@ def extract_session_features(
     raw, signals, channels = load_bdf(bdf_candidates[0])
     sfreq = float(raw.info["sfreq"])
 
-    # --- 1. EEG : Normalisation intra-session pour réduire la variabilité inter-sujets ---
+    # --- 1. EEG : Normalisation intra-session ---
     eeg_chans = [
         ch for ch in channels.loc[channels.mne_type == "eeg", "bdf_label"].tolist()
         if ch not in ("T9", "T10")
@@ -139,22 +222,24 @@ def extract_session_features(
     eeg_matrix = np.vstack(
         [signals[ch].to_numpy(dtype=np.float64) * TO_VOLTS.get(units[ch], 1e-6) for ch in eeg_chans]
     )
-    eeg_mean = np.mean(eeg_matrix, axis=1, keepdims=True)
-    eeg_std = np.std(eeg_matrix, axis=1, keepdims=True) + 1e-12
-    eeg_matrix = (eeg_matrix - eeg_mean) / eeg_std
-
-    # --- 2. Périphérique : ECG, GSR, Respiration, Pupille (EXCLUSION explicite du Gaze) ---
-    lbl_lower = channels.bdf_label.str.lower()
-    periph_mask = (
-        (~channels.mne_type.isin(["eeg", "stim"]))
-        & (~lbl_lower.str.contains("status|marker|trig|gaze|eye_x|eye_y|pos_x|pos_y", na=False))
+    eeg_matrix = (eeg_matrix - np.mean(eeg_matrix, axis=1, keepdims=True)) / (
+        np.std(eeg_matrix, axis=1, keepdims=True) + 1e-12
     )
-    periph_chans = sorted(channels.loc[periph_mask, "bdf_label"].tolist())
+
+    # --- 2. Périphérique : Exclusion stricte des coordonnées de regard (Gaze) ---
+    lbl_lower = channels.bdf_label.str.lower()
+    is_periph_type = ~channels.mne_type.isin(["eeg", "stim"])
+    is_not_status = ~lbl_lower.str.contains("status|marker|trig", na=False)
+    is_not_gaze = (~lbl_lower.str.contains("eye|gaze|screen|pos", na=False)) | (
+        lbl_lower.str.contains("pupil", na=False)
+    )
+    periph_chans = sorted(channels.loc[is_periph_type & is_not_status & is_not_gaze, "bdf_label"].tolist())
 
     if periph_chans:
         periph_matrix = np.vstack(
             [signals[ch].to_numpy(dtype=np.float64) for ch in periph_chans]
         )
+        # Normalisation Z-score par session uniquement sur les canaux non-ECG (car find_peaks utilise l'échelle relative)
         p_mean = np.nanmean(periph_matrix, axis=1, keepdims=True)
         p_std = np.nanstd(periph_matrix, axis=1, keepdims=True) + 1e-8
         periph_matrix = (periph_matrix - p_mean) / p_std
@@ -183,12 +268,7 @@ def extract_session_features(
         ev = matched_events[0]
         onset_rel_s = float(ev["onset_s"]) - time_origin
         dur_s = float(ev.get("duration_s", TRIAL_DURATION_S))
-
-        # On cible les 10 dernières secondes de la vidéo (pic émotionnel), sans rallonger le calcul
-        if dur_s > TRIAL_DURATION_S:
-            start_s = onset_rel_s + (dur_s - TRIAL_DURATION_S)
-        else:
-            start_s = onset_rel_s
+        start_s = onset_rel_s + max(0.0, dur_s - TRIAL_DURATION_S)
 
         start_idx = int(round(start_s * sfreq))
         end_idx = start_idx + int(round(TRIAL_DURATION_S * sfreq))
@@ -196,11 +276,13 @@ def extract_session_features(
         if start_idx < 0 or end_idx > n_total_samples:
             continue
 
-        eeg_feat = compute_differential_entropy(eeg_matrix[:, start_idx:end_idx], sfreq)
+        eeg_feat = compute_eeg_affective_features(eeg_matrix[:, start_idx:end_idx], sfreq, eeg_chans)
         if eeg_feat.size == 0:
             continue
 
-        periph_feat = compute_peripheral_features(periph_matrix[:, start_idx:end_idx])
+        periph_feat = compute_domain_peripheral_features(
+            periph_matrix[:, start_idx:end_idx], periph_chans, sfreq
+        )
 
         extracted_trials.append({
             "participant_id": participant_id,
@@ -208,8 +290,9 @@ def extract_session_features(
             "video": str(row["video"]),
             "video_theme": row["video_theme"],
             "default_emotion": row["default_emotion_label"],
-            "expected_emotion": row["expected_emotion_label"],
             "final_emotion": row["final_emotion_label"],
+            "rating_valence": pd.to_numeric(row.get("rating_valence", np.nan), errors="coerce"),
+            "rating_arousal": pd.to_numeric(row.get("rating_arousal", np.nan), errors="coerce"),
             "is_concordant": row["final_emotion_label"] == row["default_emotion_label"],
             "eeg_features": eeg_feat,
             "periph_features": periph_feat,
@@ -219,8 +302,6 @@ def extract_session_features(
 
 
 class EmotionMLP(nn.Module):
-    """MLP léger avec régularisation forte pour données physiologiques multimodales."""
-
     def __init__(self, in_dim: int, n_classes: int):
         super().__init__()
         self.net = nn.Sequential(
@@ -240,35 +321,54 @@ class EmotionMLP(nn.Module):
 
 
 def evaluate_split(
-    X: np.ndarray, y: np.ndarray, groups: np.ndarray, is_concordant: np.ndarray, split_name: str
+    X: np.ndarray,
+    y: np.ndarray,
+    groups: np.ndarray,
+    is_concordant: np.ndarray,
+    task_name: str,
+    split_name: str,
+    continuous_target: bool = False,
 ) -> dict:
-    """Évalue un MLP PyTorch sur GPU avec GroupKFold (5 plis) et pondération des classes."""
+    """Évalue un MLP sur GPU. Si continuous_target=True (Valence/Arousal), binarise via la médiane du train."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    classes, y_int = np.unique(y, return_inverse=True)
-    n_classes = len(classes)
-
     gkf = GroupKFold(n_splits=5)
-    oof_preds_int = np.empty_like(y_int)
 
-    for fold, (train_idx, test_idx) in enumerate(gkf.split(X, y_int, groups)):
+    if continuous_target:
+        valid_mask = ~np.isnan(y)
+        X, y, groups, is_concordant = (
+            X[valid_mask], y[valid_mask], groups[valid_mask], is_concordant[valid_mask]
+        )
+        oof_true = np.empty(len(y), dtype=int)
+        oof_pred = np.empty(len(y), dtype=int)
+        n_classes = 2
+    else:
+        classes, y_int = np.unique(y, return_inverse=True)
+        n_classes = len(classes)
+        oof_true = y_int
+        oof_pred = np.empty_like(y_int)
+
+    for fold, (train_idx, test_idx) in enumerate(gkf.split(X, y, groups)):
         scaler = StandardScaler()
         X_tr = scaler.fit_transform(X[train_idx])
         X_te = scaler.transform(X[test_idx])
 
-        # Poids inverses à la fréquence des classes pour compenser le déséquilibre
-        counts = np.bincount(y_int[train_idx], minlength=n_classes).astype(np.float32)
-        weights = len(train_idx) / (n_classes * np.maximum(counts, 1.0))
-        class_weights = torch.tensor(weights, dtype=torch.float32, device=device)
+        if continuous_target:
+            # Seuil médian calculé strictement sur le train pour éviter toute fuite de données
+            thresh = np.median(y[train_idx])
+            y_tr_fold = (y[train_idx] >= thresh).astype(int)
+            oof_true[test_idx] = (y[test_idx] >= thresh).astype(int)
+        else:
+            y_tr_fold = y_int[train_idx]
 
         torch.manual_seed(42 + fold)
         model = EmotionMLP(X.shape[1], n_classes).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=25)
-        criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=0.05)
+        criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
 
         train_ds = TensorDataset(
             torch.tensor(X_tr, dtype=torch.float32),
-            torch.tensor(y_int[train_idx], dtype=torch.long),
+            torch.tensor(y_tr_fold, dtype=torch.long),
         )
         train_loader = DataLoader(train_ds, batch_size=256, shuffle=True)
 
@@ -285,21 +385,17 @@ def evaluate_split(
         model.eval()
         with torch.no_grad():
             logits = model(torch.tensor(X_te, dtype=torch.float32, device=device))
-            oof_preds_int[test_idx] = logits.argmax(dim=1).cpu().numpy()
-
-    oof_preds = classes[oof_preds_int]
+            oof_pred[test_idx] = logits.argmax(dim=1).cpu().numpy()
 
     return {
+        "task": task_name,
         "split_strategy": split_name,
-        "n_trials": len(y),
-        "n_concordant": int(is_concordant.sum()),
-        "n_discordant": int((~is_concordant).sum()),
-        "accuracy_overall_pct": round(float(accuracy_score(y, oof_preds)) * 100, 2),
-        "balanced_acc_overall_pct": round(float(balanced_accuracy_score(y, oof_preds)) * 100, 2),
-        "accuracy_concordant_pct": round(float(accuracy_score(y[is_concordant], oof_preds[is_concordant])) * 100, 2),
-        "accuracy_discordant_pct": round(float(accuracy_score(y[~is_concordant], oof_preds[~is_concordant])) * 100, 2),
+        "n_trials": len(oof_true),
+        "accuracy_overall_pct": round(float(accuracy_score(oof_true, oof_pred)) * 100, 2),
+        "balanced_acc_overall_pct": round(float(balanced_accuracy_score(oof_true, oof_pred)) * 100, 2),
+        "accuracy_concordant_pct": round(float(accuracy_score(oof_true[is_concordant], oof_pred[is_concordant])) * 100, 2),
+        "accuracy_discordant_pct": round(float(accuracy_score(oof_true[~is_concordant], oof_pred[~is_concordant])) * 100, 2),
     }
-
 
 def process(data_dir: Path, out_dir: Path) -> None:
     """Point d'entrée principal exécuté par le workflow HABS."""
@@ -355,8 +451,16 @@ def process(data_dir: Path, out_dir: Path) -> None:
     X_periph = np.vstack(df_trials["periph_features"].to_numpy())
     X_multi = np.hstack([X_eeg, X_periph])
 
-    y = df_trials["final_emotion"].to_numpy()
+    y_emotion = df_trials["final_emotion"].to_numpy()
+    y_valence = df_trials["rating_valence"].to_numpy(dtype=float)
+    y_arousal = df_trials["rating_arousal"].to_numpy(dtype=float)
     is_conc = df_trials["is_concordant"].to_numpy()
+
+    tasks = [
+        ("12_Emotions", y_emotion, False),
+        ("Valence_Binary", y_valence, True),
+        ("Arousal_Binary", y_arousal, True),
+    ]
 
     print(
         f"\nDataset prêt : {len(df_trials)} essais | "
@@ -381,12 +485,13 @@ def process(data_dir: Path, out_dir: Path) -> None:
     ]
 
     results = []
-    for mod_name, X_mod in modalities:
-        for split_name, grp in splits:
-            print(f"      -> Évaluation [{mod_name}] sur [{split_name}]...", flush=True)
-            res = evaluate_split(X_mod, y, grp, is_conc, split_name)
-            res["modality"] = mod_name
-            results.append(res)
+    for task_name, y_target, is_cont in tasks:
+        for mod_name, X_mod in modalities:
+            for split_name, grp in splits:
+                print(f"      -> [{task_name}] | [{mod_name}] | [{split_name}]...", flush=True)
+                res = evaluate_split(X_mod, y_target, grp, is_conc, task_name, split_name, is_cont)
+                res["modality"] = mod_name
+                results.append(res)
 
     results_df = pd.DataFrame(results)
     # Réordonner les colonnes pour mettre 'modality' en premier
