@@ -1,14 +1,8 @@
-"""The only file you need to change.
-
-This one is the notebook's example feature, run over many recordings instead
-of one: load a resting-state recording with the dataset's own loader, take the
-Welch power spectrum of every electrode, and integrate 8-12 Hz to get absolute
-alpha power in uV^2. Explore in starting_notebooks/bdf_exploration.ipynb, then
-change this file -- it is the same computation, so the numbers agree.
-
-It is a starting point, not a suggestion about what to study.
+"""Reproduction de l'expérience HABS (Stimulus Confound vs Emotion Decoding)
+dans un fichier unique process.py.
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -28,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "starting_notebooks"))
 from bdf_loader import load_bdf  # noqa: E402
 
 # Paramètres de contrôle (augmenter MAX_PARTICIPANTS sur GPU, ex: 100 ou None pour tout)
-MAX_PARTICIPANTS = 50
+MAX_PARTICIPANTS = None
 USE_PREPROCESSED = True  # Utilise PREPROCESSED pour éviter de refaire l'ICA
 TRIAL_DURATION_S = 10.0  # Durée standard d'une vidéo dans HABS
 WINDOW_S = 2.0           # Fenêtres de 2s (5 fenêtres par vidéo de 10s)
@@ -308,40 +302,102 @@ def evaluate_split(
 
 
 def process(data_dir: Path, out_dir: Path) -> None:
-    """Read recordings from data_dir, write your results into out_dir.
+    """Point d'entrée principal exécuté par le workflow HABS."""
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    data_dir is the dataset root, read-only and identical for every team:
-    data_dir/CURATED/P001/..., and on the platform also labels_train.csv,
-    markers.csv and participants_train.csv. Anything you write into out_dir
-    is kept.
+    # 1. Chargement et nettoyage des annotations (gestion de TESTSUBJECT et outliers)
+    labels = pd.read_csv(data_dir / "labels_train.csv", na_values=["TESTSUBJECT"])
+    labels = labels.dropna(subset=["final_emotion_label", "video", "start_marker"])
+    if "flagged_outliers" in labels.columns:
+        labels = labels[labels["flagged_outliers"].fillna(0) == 0]
 
-    The same code runs against sample/, which has the same layout.
-    """
-    # Named rather than globbed over everything. The dataset is 351 GB: the
-    # emotion-video recordings are 150-280 MB each, resting-state about 20.
-    recordings = sorted(data_dir.glob("CURATED/P*/P*_task-resting-state_*.bdf"))
-    print(f"{len(recordings)} resting-state recording(s) found; "
-          f"using up to {RECORDINGS}")
+    # 2. Détection automatique des participants disponibles physiquement sur le disque
+    target_folder = data_dir / ("PREPROCESSED" if USE_PREPROCESSED else "CURATED")
+    if not target_folder.exists():
+        target_folder = data_dir / "CURATED"
 
-    per_channel, summary = [], []
-    for bdf in recordings[:RECORDINGS]:
-        table = alpha_power(bdf)
-        table.insert(0, "recording", bdf.stem)
-        per_channel.append(table)
+    # On ne retient que les dossiers P* qui possèdent au moins un enregistrement emotion-video
+    available_pids = {
+        p.name
+        for p in target_folder.glob("P*")
+        if p.is_dir() and list(p.glob("*_task-emotion-video*.bdf"))
+    }
 
-        strongest = table.loc[table.alpha_uV2.idxmax()]
-        summary.append({
-            "recording": bdf.stem,
-            "participant": bdf.parent.name,
-            "seconds": round(float(table.seconds.iloc[0]), 1),
-            "electrodes": len(table),
-            "alpha_uV2_mean": float(table.alpha_uV2.mean()),
-            "strongest_channel": strongest.channel,
-            "strongest_uV2": float(strongest.alpha_uV2),
-        })
-        print(f"  {bdf.stem}: {summary[-1]['alpha_uV2_mean']:.1f} uV^2 mean, "
-              f"strongest {strongest.channel} at {strongest.alpha_uV2:.1f}")
+    # Intersection avec les participants annotés dans labels_train.csv
+    participants = sorted(set(labels["participant_id"].unique()) & available_pids)
+    if MAX_PARTICIPANTS is not None:
+        participants = participants[:MAX_PARTICIPANTS]
 
-    pd.DataFrame(summary).to_csv(out_dir / "alpha.tsv", sep="\t", index=False)
-    pd.concat(per_channel).to_csv(out_dir / "alpha_by_channel.tsv", sep="\t", index=False)
-    print(f"\nwrote alpha.tsv ({len(summary)} recordings) and alpha_by_channel.tsv")
+    print(f"{len(available_pids)} participant(s) avec BDF emotion-video détectés dans {target_folder.name}.")
+    print(f"Extraction des features DE sur {len(participants)} participant(s)...")
+    all_records = []
+    for pid in participants:
+        p_labels = labels[labels["participant_id"] == pid]
+        for day, day_labels in p_labels.groupby("day"):
+            records = extract_session_features(data_dir, pid, int(day), day_labels)
+            all_records.extend(records)
+
+    if not all_records:
+        raise RuntimeError("Aucun essai valide extrait. Vérifiez les chemins BDF / metadata.")
+
+    df_trials = pd.DataFrame(all_records)
+
+    # Remplace l'ancien filtrage sur "features" : on vérifie l'homogénéité des deux modalités
+    dim_eeg = df_trials["eeg_features"].apply(len).mode()[0]
+    dim_periph = df_trials["periph_features"].apply(len).mode()[0]
+    df_trials = df_trials[
+        (df_trials["eeg_features"].apply(len) == dim_eeg)
+        & (df_trials["periph_features"].apply(len) == dim_periph)
+    ].reset_index(drop=True)
+
+    # Construction des 3 matrices d'entrée (EEG seul, Périphérique seul, Fusion multimodale)
+    X_eeg = np.vstack(df_trials["eeg_features"].to_numpy())
+    X_periph = np.vstack(df_trials["periph_features"].to_numpy())
+    X_multi = np.hstack([X_eeg, X_periph])
+
+    y = df_trials["final_emotion"].to_numpy()
+    is_conc = df_trials["is_concordant"].to_numpy()
+
+    print(
+        f"\nDataset prêt : {len(df_trials)} essais | "
+        f"EEG: {X_eeg.shape[1]} feats | Periph: {X_periph.shape[1]} feats | Multi: {X_multi.shape[1]} feats",
+        flush=True,
+    )
+    print(
+        f"      -> Concordants : {is_conc.mean() * 100:.1f}% | Discordants : {(~is_conc).mean() * 100:.1f}%",
+        flush=True,
+    )
+
+    modalities = [
+        ("EEG_only", X_eeg),
+        ("Peripheral_only", X_periph),
+        ("Multimodal_EEG+Periph", X_multi),
+    ]
+
+    splits = [
+        ("Cross-Subject (Videos partagees)", df_trials["participant_id"].to_numpy()),
+        ("Cross-Video (Videos inedites)", df_trials["video"].to_numpy()),
+        ("Cross-Theme (Themes inedits)", df_trials["video_theme"].to_numpy()),
+    ]
+
+    results = []
+    for mod_name, X_mod in modalities:
+        for split_name, grp in splits:
+            print(f"      -> Évaluation [{mod_name}] sur [{split_name}]...", flush=True)
+            res = evaluate_split(X_mod, y, grp, is_conc, split_name)
+            res["modality"] = mod_name
+            results.append(res)
+
+    results_df = pd.DataFrame(results)
+    # Réordonner les colonnes pour mettre 'modality' en premier
+    cols = ["modality"] + [c for c in results_df.columns if c != "modality"]
+    results_df = results_df[cols]
+
+    print("\n--- RÉSULTATS COMPARATIFS PAR MODALITÉ ---", flush=True)
+    print(results_df.to_string(index=False), flush=True)
+
+    results_df.to_csv(out_dir / "habs_reproduction_results.csv", index=False)
+    df_trials.drop(columns=["eeg_features", "periph_features"]).to_csv(
+        out_dir / "extracted_trials_metadata.csv", index=False
+    )
+    print(f"Fichiers sauvegardés dans {out_dir}.", flush=True)
