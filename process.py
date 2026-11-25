@@ -14,6 +14,9 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score
 from sklearn.model_selection import GroupKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "starting_notebooks"))
 from bdf_loader import load_bdf  # noqa: E402
@@ -67,18 +70,17 @@ def compute_differential_entropy(eeg_trial: np.ndarray, sfreq: float) -> np.ndar
 
 
 def compute_peripheral_features(periph_trial: np.ndarray) -> np.ndarray:
-    """Extrait des statistiques temporelles robustes pour chaque canal périphérique."""
+    """Extrait des statistiques robustes aux légers décalages temporels (ECG, GSR, Resp, Pupille)."""
     if periph_trial.size == 0:
         return np.array([])
 
     n_chans, n_samples = periph_trial.shape
     half = n_samples // 2
 
-    mean_all = np.zeros(n_chans)
+    med_all = np.zeros(n_chans)
+    iqr_all = np.zeros(n_chans)
     std_all = np.zeros(n_chans)
-    ptp_all = np.zeros(n_chans)
     delta_response = np.zeros(n_chans)
-    diff_abs_mean = np.zeros(n_chans)
 
     for i in range(n_chans):
         sig = periph_trial[i]
@@ -86,24 +88,23 @@ def compute_peripheral_features(periph_trial: np.ndarray) -> np.ndarray:
         if valid.size == 0:
             continue
 
-        mean_all[i] = np.mean(valid)
+        med_all[i] = np.median(valid)
+        q75, q25 = np.percentile(valid, [75, 25])
+        iqr_all[i] = q75 - q25
         std_all[i] = np.std(valid)
-        ptp_all[i] = np.max(valid) - np.min(valid)
-        if valid.size > 1:
-            diff_abs_mean[i] = np.mean(np.abs(np.diff(valid)))
 
         v1 = sig[:half][~np.isnan(sig[:half])]
         v2 = sig[half:][~np.isnan(sig[half:])]
         if v1.size > 0 and v2.size > 0:
-            delta_response[i] = np.mean(v2) - np.mean(v1)
+            delta_response[i] = np.median(v2) - np.median(v1)
 
-    return np.concatenate([mean_all, std_all, ptp_all, delta_response, diff_abs_mean])
+    return np.concatenate([med_all, iqr_all, std_all, delta_response])
 
 
 def extract_session_features(
     data_dir: Path, participant_id: str, day: int, session_labels: pd.DataFrame
 ) -> list[dict]:
-    """Charge un BDF emotion-video et extrait EEG (DE) + signaux périphériques."""
+    """Charge un BDF emotion-video et extrait EEG (DE normalisée) + signaux autonomes (sans gaze)."""
     base_folder = "PREPROCESSED" if USE_PREPROCESSED else "CURATED"
     p_dir = data_dir / base_folder / participant_id
     if not p_dir.exists():
@@ -129,7 +130,7 @@ def extract_session_features(
     raw, signals, channels = load_bdf(bdf_candidates[0])
     sfreq = float(raw.info["sfreq"])
 
-    # --- 1. Préparation des canaux EEG ---
+    # --- 1. EEG : Normalisation intra-session pour réduire la variabilité inter-sujets ---
     eeg_chans = [
         ch for ch in channels.loc[channels.mne_type == "eeg", "bdf_label"].tolist()
         if ch not in ("T9", "T10")
@@ -138,11 +139,15 @@ def extract_session_features(
     eeg_matrix = np.vstack(
         [signals[ch].to_numpy(dtype=np.float64) * TO_VOLTS.get(units[ch], 1e-6) for ch in eeg_chans]
     )
+    eeg_mean = np.mean(eeg_matrix, axis=1, keepdims=True)
+    eeg_std = np.std(eeg_matrix, axis=1, keepdims=True) + 1e-12
+    eeg_matrix = (eeg_matrix - eeg_mean) / eeg_std
 
-    # --- 2. Préparation des canaux périphériques (ECG, GSR, Resp, Pupille, Gaze) ---
-    # On exclut les canaux EEG et le canal de statut/marqueurs ('stim' / 'Status')
-    periph_mask = (~channels.mne_type.isin(["eeg", "stim"])) & (
-        ~channels.bdf_label.str.lower().str.contains("status|marker|trig", na=False)
+    # --- 2. Périphérique : ECG, GSR, Respiration, Pupille (EXCLUSION explicite du Gaze) ---
+    lbl_lower = channels.bdf_label.str.lower()
+    periph_mask = (
+        (~channels.mne_type.isin(["eeg", "stim"]))
+        & (~lbl_lower.str.contains("status|marker|trig|gaze|eye_x|eye_y|pos_x|pos_y", na=False))
     )
     periph_chans = sorted(channels.loc[periph_mask, "bdf_label"].tolist())
 
@@ -150,7 +155,6 @@ def extract_session_features(
         periph_matrix = np.vstack(
             [signals[ch].to_numpy(dtype=np.float64) for ch in periph_chans]
         )
-        # Normalisation Z-score par session pour éliminer les différences anatomiques entre sujets
         p_mean = np.nanmean(periph_matrix, axis=1, keepdims=True)
         p_std = np.nanstd(periph_matrix, axis=1, keepdims=True) + 1e-8
         periph_matrix = (periph_matrix - p_mean) / p_std
@@ -176,8 +180,17 @@ def extract_session_features(
         if not matched_events:
             continue
 
-        onset_rel_s = float(matched_events[0]["onset_s"]) - time_origin
-        start_idx = int(round(onset_rel_s * sfreq))
+        ev = matched_events[0]
+        onset_rel_s = float(ev["onset_s"]) - time_origin
+        dur_s = float(ev.get("duration_s", TRIAL_DURATION_S))
+
+        # On cible les 10 dernières secondes de la vidéo (pic émotionnel), sans rallonger le calcul
+        if dur_s > TRIAL_DURATION_S:
+            start_s = onset_rel_s + (dur_s - TRIAL_DURATION_S)
+        else:
+            start_s = onset_rel_s
+
+        start_idx = int(round(start_s * sfreq))
         end_idx = start_idx + int(round(TRIAL_DURATION_S * sfreq))
 
         if start_idx < 0 or end_idx > n_total_samples:
@@ -204,36 +217,87 @@ def extract_session_features(
 
     return extracted_trials
 
+
+class EmotionMLP(nn.Module):
+    """MLP léger avec régularisation forte pour données physiologiques multimodales."""
+
+    def __init__(self, in_dim: int, n_classes: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, 256),
+            nn.BatchNorm1d(256),
+            nn.SiLU(),
+            nn.Dropout(0.45),
+            nn.Linear(256, 128),
+            nn.BatchNorm1d(128),
+            nn.SiLU(),
+            nn.Dropout(0.35),
+            nn.Linear(128, n_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
 def evaluate_split(
     X: np.ndarray, y: np.ndarray, groups: np.ndarray, is_concordant: np.ndarray, split_name: str
 ) -> dict:
-    """Évalue un classifieur linéaire avec GroupKFold et détaille concordant vs discordant."""
+    """Évalue un MLP PyTorch sur GPU avec GroupKFold (5 plis) et pondération des classes."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    classes, y_int = np.unique(y, return_inverse=True)
+    n_classes = len(classes)
+
     gkf = GroupKFold(n_splits=5)
-    oof_preds = np.empty_like(y)
+    oof_preds_int = np.empty_like(y_int)
 
-    clf = make_pipeline(
-        StandardScaler(),
-        LogisticRegression(max_iter=1000, C=0.1, class_weight="balanced"),
-    )
+    for fold, (train_idx, test_idx) in enumerate(gkf.split(X, y_int, groups)):
+        scaler = StandardScaler()
+        X_tr = scaler.fit_transform(X[train_idx])
+        X_te = scaler.transform(X[test_idx])
 
-    for train_idx, test_idx in gkf.split(X, y, groups):
-        clf.fit(X[train_idx], y[train_idx])
-        oof_preds[test_idx] = clf.predict(X[test_idx])
+        # Poids inverses à la fréquence des classes pour compenser le déséquilibre
+        counts = np.bincount(y_int[train_idx], minlength=n_classes).astype(np.float32)
+        weights = len(train_idx) / (n_classes * np.maximum(counts, 1.0))
+        class_weights = torch.tensor(weights, dtype=torch.float32, device=device)
 
-    acc_all = accuracy_score(y, oof_preds)
-    bacc_all = balanced_accuracy_score(y, oof_preds)
-    acc_conc = accuracy_score(y[is_concordant], oof_preds[is_concordant])
-    acc_disc = accuracy_score(y[~is_concordant], oof_preds[~is_concordant])
+        torch.manual_seed(42 + fold)
+        model = EmotionMLP(X.shape[1], n_classes).to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=25)
+        criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=0.05)
+
+        train_ds = TensorDataset(
+            torch.tensor(X_tr, dtype=torch.float32),
+            torch.tensor(y_int[train_idx], dtype=torch.long),
+        )
+        train_loader = DataLoader(train_ds, batch_size=256, shuffle=True)
+
+        model.train()
+        for _ in range(25):
+            for bx, by in train_loader:
+                bx, by = bx.to(device), by.to(device)
+                optimizer.zero_grad()
+                loss = criterion(model(bx), by)
+                loss.backward()
+                optimizer.step()
+            scheduler.step()
+
+        model.eval()
+        with torch.no_grad():
+            logits = model(torch.tensor(X_te, dtype=torch.float32, device=device))
+            oof_preds_int[test_idx] = logits.argmax(dim=1).cpu().numpy()
+
+    oof_preds = classes[oof_preds_int]
 
     return {
         "split_strategy": split_name,
         "n_trials": len(y),
         "n_concordant": int(is_concordant.sum()),
         "n_discordant": int((~is_concordant).sum()),
-        "accuracy_overall_pct": round(float(acc_all) * 100, 2),
-        "balanced_acc_overall_pct": round(float(bacc_all) * 100, 2),
-        "accuracy_concordant_pct": round(float(acc_conc) * 100, 2),
-        "accuracy_discordant_pct": round(float(acc_disc) * 100, 2),
+        "accuracy_overall_pct": round(float(accuracy_score(y, oof_preds)) * 100, 2),
+        "balanced_acc_overall_pct": round(float(balanced_accuracy_score(y, oof_preds)) * 100, 2),
+        "accuracy_concordant_pct": round(float(accuracy_score(y[is_concordant], oof_preds[is_concordant])) * 100, 2),
+        "accuracy_discordant_pct": round(float(accuracy_score(y[~is_concordant], oof_preds[~is_concordant])) * 100, 2),
     }
 
 
