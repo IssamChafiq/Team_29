@@ -12,3 +12,4 @@ numpy==2.4.6
 pandas==3.0.1
 scipy==1.17.1
 scikit-learn>=1.6.0
+torch>=2.5.0
