@@ -159,42 +159,66 @@ def _extract_generic_autonomic(sig: np.ndarray) -> np.ndarray:
     delta = (np.median(v2) - np.median(v1)) if (v1.size > 0 and v2.size > 0) else 0.0
     return np.array([med, iqr, std, delta])
 
-def _extract_gaze_kinematics(gx: np.ndarray, gy: np.ndarray, sfreq: float) -> np.ndarray:
+def _extract_gaze_entropy(gx: np.ndarray, gy: np.ndarray, sfreq: float, grid_size: int = 5) -> np.ndarray:
     """
-    Extrait la dynamique du mouvement oculaire sans utiliser les coordonnées brutes (X, Y)
-    afin de limiter l'identification spatiale de la vidéo.
+    Calcule la Stationary Gaze Entropy (SGE) et la Gaze Transition Entropy (GTE)
+    sur une grille normalisée par essai (invariante à la position absolue à l'écran).
     """
     valid = (~np.isnan(gx)) & (~np.isnan(gy))
     if np.sum(valid) < int(2 * sfreq):
-        return np.zeros(6)
+        return np.zeros(4)
 
-    # Interpolation linéaire brève sur les micro-clignements
-    idx = np.arange(gx.size)
-    gx_clean = np.interp(idx, idx[valid], gx[valid])
-    gy_clean = np.interp(idx, idx[valid], gy[valid])
+    gx_v = gx[valid]
+    gy_v = gy[valid]
 
-    # Vitesse instantanée (norme du vecteur déplacement par unité de temps)
-    vx = np.diff(gx_clean) * sfreq
-    vy = np.diff(gy_clean) * sfreq
-    speed = np.hypot(vx, vy)
+    # Normalisation robuste par rapport au centre du regard de l'essai (centrage sur la médiane)
+    # pour mesurer la dispersion relative plutôt que les coordonnées absolues de la vidéo
+    gx_rel = gx_v - np.median(gx_v)
+    gy_rel = gy_v - np.median(gy_v)
+    scale = max(np.percentile(np.hypot(gx_rel, gy_rel), 95), 1e-6)
+    gx_norm = np.clip(gx_rel / scale, -1.0, 1.0)
+    gy_norm = np.clip(gy_rel / scale, -1.0, 1.0)
 
-    # Accélération instantanée (changements brusques de direction / saccades)
-    accel = np.diff(speed) * sfreq
+    # 1. Stationary Gaze Entropy (SGE) sur grille grid_size x grid_size
+    hist, _, _ = np.histogram2d(gx_norm, gy_norm, bins=grid_size, range=[[-1.0, 1.0], [-1.0, 1.0]])
+    probs = hist.ravel() / (np.sum(hist) + 1e-12)
+    probs_nz = probs[probs > 0]
+    sge = -np.sum(probs_nz * np.log2(probs_nz)) / np.log2(grid_size * grid_size)  # Normalisé entre 0 et 1
 
-    speed_med = np.median(speed)
-    speed_iqr = np.percentile(speed, 75) - np.percentile(speed, 25)
-    speed_p90 = np.percentile(speed, 90)
-    accel_std = np.std(accel)
+    # 2. Gaze Transition Entropy (GTE) : entropie des transitions entre cases successives
+    bx = np.clip(((gx_norm + 1.0) * 0.5 * grid_size).astype(int), 0, grid_size - 1)
+    by = np.clip(((gy_norm + 1.0) * 0.5 * grid_size).astype(int), 0, grid_size - 1)
+    cell_ids = bx * grid_size + by
 
-    # Taux de saccades rapides (échantillons dépassant médiane + 3 * IQR)
-    saccade_thresh = speed_med + 3.0 * (speed_iqr + 1e-8)
-    saccade_rate = np.mean(speed > saccade_thresh)
+    n_cells = grid_size * grid_size
+    trans_counts = np.zeros((n_cells, n_cells), dtype=np.float64)
+    np.add.at(trans_counts, (cell_ids[:-1], cell_ids[1:]), 1.0)
+    row_sums = trans_counts.sum(axis=1, keepdims=True)
+    valid_rows = row_sums.ravel() > 0
+    if np.any(valid_rows):
+        trans_probs = np.divide(trans_counts, row_sums, out=np.zeros_like(trans_counts), where=row_sums > 0)
+        p_i = probs.reshape(-1, 1)
+        mask = trans_probs > 0
+        gte = -np.sum(p_i * np.where(mask, trans_probs * np.log2(np.where(mask, trans_probs, 1.0)), 0.0))
+        gte /= np.log2(n_cells)
+    else:
+        gte = 0.0
 
-    # Évolution de l'agitation oculaire entre la 1re et la 2e moitié de la fenêtre
-    half = speed.size // 2
-    speed_delta = np.median(speed[half:]) - np.median(speed[:half])
+    # 3. Évolution temporelle de la SGE (2e moitié - 1re moitié de la fenêtre)
+    half = gx_norm.size // 2
+    if half > 10:
+        h1, _, _ = np.histogram2d(gx_norm[:half], gy_norm[:half], bins=grid_size, range=[[-1.0, 1.0], [-1.0, 1.0]])
+        h2, _, _ = np.histogram2d(gx_norm[half:], gy_norm[half:], bins=grid_size, range=[[-1.0, 1.0], [-1.0, 1.0]])
+        p1 = h1.ravel() / (np.sum(h1) + 1e-12)
+        p2 = h2.ravel() / (np.sum(h2) + 1e-12)
+        sge_1 = -np.sum(p1[p1 > 0] * np.log2(p1[p1 > 0])) / np.log2(n_cells)
+        sge_2 = -np.sum(p2[p2 > 0] * np.log2(p2[p2 > 0])) / np.log2(n_cells)
+        sge_delta = sge_2 - sge_1
+    else:
+        sge_delta = 0.0
 
-    return np.array([speed_med, speed_iqr, speed_p90, accel_std, saccade_rate, speed_delta])
+    # Indicateur de présence valide de l'eye-tracker (1.0 = signal valide, 0.0 = capteur absent)
+    return np.array([sge, gte, sge_delta, 1.0])
 
 def compute_domain_peripheral_features(
     periph_trial: np.ndarray, periph_chans: list[str], sfreq: float
@@ -342,9 +366,9 @@ def extract_session_features(
         )
 
         gaze_feat = (
-            _extract_gaze_kinematics(gx_sig[start_idx:end_idx], gy_sig[start_idx:end_idx], sfreq)
+            _extract_gaze_entropy(gx_sig[start_idx:end_idx], gy_sig[start_idx:end_idx], sfreq)
             if gx_sig is not None
-            else np.zeros(6)
+            else np.zeros(4)
         )
 
         extracted_trials.append({
@@ -382,6 +406,60 @@ class EmotionMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
+
+class GradientReversalFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, alpha: float) -> torch.Tensor:
+        ctx.alpha = alpha
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        return -ctx.alpha * grad_output, None
+
+
+class GradientReversalLayer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.alpha = 0.0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return GradientReversalFunction.apply(x, self.alpha)
+
+
+class DomainAdversarialEmotionMLP(nn.Module):
+    """
+    Encodeur partagé + tête d'émotion + discriminateur adversarial de vidéo (DANN).
+    Punit l'encodeur s'il encode l'identité de la vidéo plutôt que l'état physiologique.
+    """
+
+    def __init__(self, in_dim: int, n_classes: int, n_videos: int):
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Linear(in_dim, 256),
+            nn.BatchNorm1d(256),
+            nn.SiLU(),
+            nn.Dropout(0.45),
+            nn.Linear(256, 128),
+            nn.BatchNorm1d(128),
+            nn.SiLU(),
+            nn.Dropout(0.35),
+        )
+        self.emotion_head = nn.Linear(128, n_classes)
+
+        self.grl = GradientReversalLayer()
+        self.video_adversary = nn.Sequential(
+            nn.Linear(128, 64),
+            nn.SiLU(),
+            nn.Linear(64, n_videos),
+        )
+
+    def forward(self, x: torch.Tensor, alpha: float = 0.0):
+        h = self.encoder(x)
+        emo_logits = self.emotion_head(h)
+        self.grl.alpha = alpha
+        vid_logits = self.video_adversary(self.grl(h))
+        return emo_logits, vid_logits
 
 
 def evaluate_split(
@@ -461,6 +539,96 @@ def evaluate_split(
         "accuracy_discordant_pct": round(float(accuracy_score(oof_true[~is_concordant], oof_pred[~is_concordant])) * 100, 2),
     }
 
+def evaluate_adversarial_split(
+    X: np.ndarray,
+    y: np.ndarray,
+    video_ids: np.ndarray,
+    groups: np.ndarray,
+    is_concordant: np.ndarray,
+    task_name: str,
+    split_name: str,
+    continuous_target: bool = False,
+    adv_weight: float = 0.2,
+) -> dict:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gkf = GroupKFold(n_splits=5)
+
+    if continuous_target:
+        valid_mask = ~np.isnan(y)
+        X, y, video_ids, groups, is_concordant = (
+            X[valid_mask], y[valid_mask], video_ids[valid_mask], groups[valid_mask], is_concordant[valid_mask]
+        )
+        oof_true = np.empty(len(y), dtype=int)
+        oof_pred = np.empty(len(y), dtype=int)
+        n_classes = 2
+    else:
+        classes, y_int = np.unique(y, return_inverse=True)
+        n_classes = len(classes)
+        oof_true = y_int
+        oof_pred = np.empty_like(y_int)
+
+    n_epochs = 25
+
+    for fold, (train_idx, test_idx) in enumerate(gkf.split(X, y, groups)):
+        scaler = StandardScaler()
+        X_tr = scaler.fit_transform(X[train_idx])
+        X_te = scaler.transform(X[test_idx])
+
+        if continuous_target:
+            thresh = np.median(y[train_idx])
+            y_tr_fold = (y[train_idx] >= thresh).astype(int)
+            oof_true[test_idx] = (y[test_idx] >= thresh).astype(int)
+        else:
+            y_tr_fold = y_int[train_idx]
+
+        # Encodage des vidéos présentes uniquement dans le train
+        _, vid_tr_int = np.unique(video_ids[train_idx], return_inverse=True)
+        n_train_videos = int(vid_tr_int.max()) + 1
+
+        torch.manual_seed(42 + fold)
+        model = DomainAdversarialEmotionMLP(X.shape[1], n_classes, n_train_videos).to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=n_epochs)
+        crit_emo = nn.CrossEntropyLoss(label_smoothing=0.05)
+        crit_vid = nn.CrossEntropyLoss()
+
+        train_ds = TensorDataset(
+            torch.tensor(X_tr, dtype=torch.float32),
+            torch.tensor(y_tr_fold, dtype=torch.long),
+            torch.tensor(vid_tr_int, dtype=torch.long),
+        )
+        train_loader = DataLoader(train_ds, batch_size=256, shuffle=True)
+
+        model.train()
+        for epoch in range(n_epochs):
+            # Montée progressive de la punition adversariale (schedule DANN classique)
+            p = float(epoch) / float(n_epochs)
+            alpha = adv_weight * (2.0 / (1.0 + np.exp(-10.0 * p)) - 1.0)
+
+            for bx, by, bv in train_loader:
+                bx, by, bv = bx.to(device), by.to(device), bv.to(device)
+                optimizer.zero_grad()
+                emo_logits, vid_logits = model(bx, alpha=alpha)
+                loss = crit_emo(emo_logits, by) + crit_vid(vid_logits, bv)
+                loss.backward()
+                optimizer.step()
+            scheduler.step()
+
+        model.eval()
+        with torch.no_grad():
+            emo_logits, _ = model(torch.tensor(X_te, dtype=torch.float32, device=device), alpha=0.0)
+            oof_pred[test_idx] = emo_logits.argmax(dim=1).cpu().numpy()
+
+    return {
+        "task": task_name,
+        "split_strategy": split_name,
+        "n_trials": len(oof_true),
+        "accuracy_overall_pct": round(float(accuracy_score(oof_true, oof_pred)) * 100, 2),
+        "balanced_acc_overall_pct": round(float(balanced_accuracy_score(oof_true, oof_pred)) * 100, 2),
+        "accuracy_concordant_pct": round(float(accuracy_score(oof_true[is_concordant], oof_pred[is_concordant])) * 100, 2),
+        "accuracy_discordant_pct": round(float(accuracy_score(oof_true[~is_concordant], oof_pred[~is_concordant])) * 100, 2),
+    }
+
 def process(data_dir: Path, out_dir: Path) -> None:
     """Point d'entrée principal exécuté par le workflow HABS."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -520,14 +688,11 @@ def process(data_dir: Path, out_dir: Path) -> None:
     X_multi_with_gaze = np.hstack([X_eeg, X_periph_no_gaze, X_gaze])
 
     y_emotion = df_trials["final_emotion"].to_numpy()
-    y_valence = df_trials["rating_valence"].to_numpy(dtype=float)
-    y_arousal = df_trials["rating_arousal"].to_numpy(dtype=float)
     is_conc = df_trials["is_concordant"].to_numpy()
+    video_ids = df_trials["video"].to_numpy()
 
     tasks = [
-        ("12_Emotions", y_emotion, False),
-        ("Valence_Binary", y_valence, True),
-        ("Arousal_Binary", y_arousal, True),
+        ("12_Emotions", y_emotion, False)
     ]
 
     print(
@@ -554,14 +719,42 @@ def process(data_dir: Path, out_dir: Path) -> None:
         ("Cross-Theme (Themes inedits)", df_trials["video_theme"].to_numpy()),
     ]
 
+    adv_configs = [
+        ("MLP_Standard", 0.0),
+        ("DANN_VideoPunish", 0.2),
+    ]
+    # NO DANN HERE
+    #results = []
+    #for task_name, y_target, is_cont in tasks:
+    #    for mod_name, X_mod in modalities:
+    #        for split_name, grp in splits:
+    #            print(f"      -> [{task_name}] | [{mod_name}] | [{split_name}]...", flush=True)
+    #            res = evaluate_split(X_mod, y_target, grp, is_conc, task_name, split_name, is_cont)
+    #            res["modality"] = mod_name
+    #            results.append(res)
     results = []
-    for task_name, y_target, is_cont in tasks:
-        for mod_name, X_mod in modalities:
-            for split_name, grp in splits:
-                print(f"      -> [{task_name}] | [{mod_name}] | [{split_name}]...", flush=True)
-                res = evaluate_split(X_mod, y_target, grp, is_conc, task_name, split_name, is_cont)
-                res["modality"] = mod_name
-                results.append(res)
+    for model_label, adv_w in adv_configs:
+        for task_name, y_target, is_cont in tasks:
+            for mod_name, X_mod in modalities:
+                for split_name, grp in splits:
+                    print(
+                        f"      -> [{model_label}] | [{task_name}] | [{mod_name}] | [{split_name}]...",
+                        flush=True,
+                    )
+                    res = evaluate_adversarial_split(
+                        X_mod,
+                        y_target,
+                        video_ids,
+                        grp,
+                        is_conc,
+                        task_name,
+                        split_name,
+                        continuous_target=is_cont,
+                        adv_weight=adv_w,
+                    )
+                    res["model"] = model_label
+                    res["modality"] = mod_name
+                    results.append(res)
 
     results_df = pd.DataFrame(results)
     # Réordonner les colonnes pour mettre 'modality' en premier
