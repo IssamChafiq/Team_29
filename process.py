@@ -600,16 +600,22 @@ def evaluate_adversarial_split(
         train_loader = DataLoader(train_ds, batch_size=256, shuffle=True)
 
         model.train()
+        warmup_epochs = 8
         for epoch in range(n_epochs):
-            # Montée progressive de la punition adversariale (schedule DANN classique)
-            p = float(epoch) / float(n_epochs)
-            alpha = adv_weight * (2.0 / (1.0 + np.exp(-10.0 * p)) - 1.0)
+            # 1. Warmup sur les émotions seules, puis montée douce de la punition
+            if epoch < warmup_epochs:
+                alpha = 0.0
+            else:
+                p = float(epoch - warmup_epochs) / float(n_epochs - warmup_epochs)
+                alpha = adv_weight * (2.0 / (1.0 + np.exp(-10.0 * p)) - 1.0)
 
             for bx, by, bv in train_loader:
                 bx, by, bv = bx.to(device), by.to(device), bv.to(device)
                 optimizer.zero_grad()
                 emo_logits, vid_logits = model(bx, alpha=alpha)
-                loss = crit_emo(emo_logits, by) + crit_vid(vid_logits, bv)
+                loss_emo = crit_emo(emo_logits, by)
+                # On n'applique la perte adversariale qu'après le warmup
+                loss = loss_emo + (crit_vid(vid_logits, bv) if alpha > 0.0 else 0.0)
                 loss.backward()
                 optimizer.step()
             scheduler.step()
@@ -707,8 +713,8 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     modalities = [
         ("EEG_only", X_eeg),
-        ("Peripheral_no_Gaze", X_periph_no_gaze),
-        ("Peripheral_with_Gaze", X_periph_with_gaze),
+        #("Peripheral_no_Gaze", X_periph_no_gaze),
+        #("Peripheral_with_Gaze", X_periph_with_gaze),
         ("Multimodal_no_Gaze", X_multi_no_gaze),
         ("Multimodal_with_Gaze", X_multi_with_gaze),
     ]
@@ -721,8 +727,10 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     adv_configs = [
         ("MLP_Standard", 0.0),
-        ("DANN_VideoPunish", 0.2),
+        ("DANN_Light_0.03", 0.03),
+        ("DANN_Medium_0.08", 0.08),
     ]
+
     # NO DANN HERE
     #results = []
     #for task_name, y_target, is_cont in tasks:
@@ -732,6 +740,7 @@ def process(data_dir: Path, out_dir: Path) -> None:
     #            res = evaluate_split(X_mod, y_target, grp, is_conc, task_name, split_name, is_cont)
     #            res["modality"] = mod_name
     #            results.append(res)
+
     results = []
     for model_label, adv_w in adv_configs:
         for task_name, y_target, is_cont in tasks:
