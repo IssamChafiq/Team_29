@@ -159,6 +159,42 @@ def _extract_generic_autonomic(sig: np.ndarray) -> np.ndarray:
     delta = (np.median(v2) - np.median(v1)) if (v1.size > 0 and v2.size > 0) else 0.0
     return np.array([med, iqr, std, delta])
 
+def _extract_gaze_kinematics(gx: np.ndarray, gy: np.ndarray, sfreq: float) -> np.ndarray:
+    """
+    Extrait la dynamique du mouvement oculaire sans utiliser les coordonnées brutes (X, Y)
+    afin de limiter l'identification spatiale de la vidéo.
+    """
+    valid = (~np.isnan(gx)) & (~np.isnan(gy))
+    if np.sum(valid) < int(2 * sfreq):
+        return np.zeros(6)
+
+    # Interpolation linéaire brève sur les micro-clignements
+    idx = np.arange(gx.size)
+    gx_clean = np.interp(idx, idx[valid], gx[valid])
+    gy_clean = np.interp(idx, idx[valid], gy[valid])
+
+    # Vitesse instantanée (norme du vecteur déplacement par unité de temps)
+    vx = np.diff(gx_clean) * sfreq
+    vy = np.diff(gy_clean) * sfreq
+    speed = np.hypot(vx, vy)
+
+    # Accélération instantanée (changements brusques de direction / saccades)
+    accel = np.diff(speed) * sfreq
+
+    speed_med = np.median(speed)
+    speed_iqr = np.percentile(speed, 75) - np.percentile(speed, 25)
+    speed_p90 = np.percentile(speed, 90)
+    accel_std = np.std(accel)
+
+    # Taux de saccades rapides (échantillons dépassant médiane + 3 * IQR)
+    saccade_thresh = speed_med + 3.0 * (speed_iqr + 1e-8)
+    saccade_rate = np.mean(speed > saccade_thresh)
+
+    # Évolution de l'agitation oculaire entre la 1re et la 2e moitié de la fenêtre
+    half = speed.size // 2
+    speed_delta = np.median(speed[half:]) - np.median(speed[:half])
+
+    return np.array([speed_med, speed_iqr, speed_p90, accel_std, saccade_rate, speed_delta])
 
 def compute_domain_peripheral_features(
     periph_trial: np.ndarray, periph_chans: list[str], sfreq: float
@@ -224,25 +260,48 @@ def extract_session_features(
         np.std(eeg_matrix, axis=1, keepdims=True) + 1e-12
     )
 
-    # --- 2. Périphérique : Exclusion stricte des coordonnées de regard (Gaze) ---
     lbl_lower = channels.bdf_label.str.lower()
     is_periph_type = ~channels.mne_type.isin(["eeg", "stim"])
     is_not_status = ~lbl_lower.str.contains("status|marker|trig", na=False)
-    is_not_gaze = (~lbl_lower.str.contains("eye|gaze|screen|pos", na=False)) | (
+
+    # 1. Canaux autonomes sans coordonnées de regard (ECG, GSR, Resp, Pupille)
+    is_autonomic = (~lbl_lower.str.contains("eye|gaze|screen|pos", na=False)) | (
         lbl_lower.str.contains("pupil", na=False)
     )
-    periph_chans = sorted(channels.loc[is_periph_type & is_not_status & is_not_gaze, "bdf_label"].tolist())
+    periph_chans = sorted(channels.loc[is_periph_type & is_not_status & is_autonomic, "bdf_label"].tolist())
 
+    # 2. Canaux de coordonnées du regard (Gaze X et Gaze Y) pour l'étude d'ablation
+    is_gaze_xy = (
+        is_periph_type
+        & is_not_status
+        & lbl_lower.str.contains("gaze|eye_x|eye_y|pos_x|pos_y", na=False)
+        & (~lbl_lower.str.contains("pupil", na=False))
+    )
+    gaze_chans = sorted(channels.loc[is_gaze_xy, "bdf_label"].tolist())
+
+    # Chargement et normalisation des matrices
     if periph_chans:
-        periph_matrix = np.vstack(
-            [signals[ch].to_numpy(dtype=np.float64) for ch in periph_chans]
+        periph_matrix = np.vstack([signals[ch].to_numpy(dtype=np.float64) for ch in periph_chans])
+        periph_matrix = (periph_matrix - np.nanmean(periph_matrix, axis=1, keepdims=True)) / (
+            np.nanstd(periph_matrix, axis=1, keepdims=True) + 1e-8
         )
-        # Normalisation Z-score par session uniquement sur les canaux non-ECG (car find_peaks utilise l'échelle relative)
-        p_mean = np.nanmean(periph_matrix, axis=1, keepdims=True)
-        p_std = np.nanstd(periph_matrix, axis=1, keepdims=True) + 1e-8
-        periph_matrix = (periph_matrix - p_mean) / p_std
     else:
         periph_matrix = np.empty((0, eeg_matrix.shape[1]))
+
+    if len(gaze_chans) >= 2:
+        # On prend la première paire (X, Y) disponible (ou moyenne binoculaire si 4 canaux)
+        x_chans = [c for c in gaze_chans if "x" in c.lower()]
+        y_chans = [c for c in gaze_chans if "y" in c.lower()]
+        if x_chans and y_chans:
+            gx_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in x_chans]), axis=0)
+            gy_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in y_chans]), axis=0)
+            # Normalisation par session pour ramener à la résolution d'écran
+            gx_sig = (gx_sig - np.nanmean(gx_sig)) / (np.nanstd(gx_sig) + 1e-8)
+            gy_sig = (gy_sig - np.nanmean(gy_sig)) / (np.nanstd(gy_sig) + 1e-8)
+        else:
+            gx_sig, gy_sig = None, None
+    else:
+        gx_sig, gy_sig = None, None
 
     n_total_samples = eeg_matrix.shape[1]
     extracted_trials = []
@@ -282,6 +341,12 @@ def extract_session_features(
             periph_matrix[:, start_idx:end_idx], periph_chans, sfreq
         )
 
+        gaze_feat = (
+            _extract_gaze_kinematics(gx_sig[start_idx:end_idx], gy_sig[start_idx:end_idx], sfreq)
+            if gx_sig is not None
+            else np.zeros(6)
+        )
+
         extracted_trials.append({
             "participant_id": participant_id,
             "day": day,
@@ -294,6 +359,7 @@ def extract_session_features(
             "is_concordant": row["final_emotion_label"] == row["default_emotion_label"],
             "eeg_features": eeg_feat,
             "periph_features": periph_feat,
+            "gaze_features": gaze_feat,
         })
 
     return extracted_trials
@@ -446,8 +512,12 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     # Construction des 3 matrices d'entrée (EEG seul, Périphérique seul, Fusion multimodale)
     X_eeg = np.vstack(df_trials["eeg_features"].to_numpy())
-    X_periph = np.vstack(df_trials["periph_features"].to_numpy())
-    X_multi = np.hstack([X_eeg, X_periph])
+    X_periph_no_gaze = np.vstack(df_trials["periph_features"].to_numpy())
+    X_gaze = np.vstack(df_trials["gaze_features"].to_numpy())
+
+    X_periph_with_gaze = np.hstack([X_periph_no_gaze, X_gaze])
+    X_multi_no_gaze = np.hstack([X_eeg, X_periph_no_gaze])
+    X_multi_with_gaze = np.hstack([X_eeg, X_periph_no_gaze, X_gaze])
 
     y_emotion = df_trials["final_emotion"].to_numpy()
     y_valence = df_trials["rating_valence"].to_numpy(dtype=float)
@@ -462,7 +532,7 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     print(
         f"\nDataset prêt : {len(df_trials)} essais | "
-        f"EEG: {X_eeg.shape[1]} feats | Periph: {X_periph.shape[1]} feats | Multi: {X_multi.shape[1]} feats",
+        f"EEG: {X_eeg.shape[1]} feats | Periph no Gaze: {X_periph_no_gaze.shape[1]} feats | Multi no Gaze: {X_multi_no_gaze.shape[1]} feats | Multi with Gaze: {X_multi_with_gaze.shape[1]} feats",
         flush=True,
     )
     print(
@@ -472,8 +542,10 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     modalities = [
         ("EEG_only", X_eeg),
-        ("Peripheral_only", X_periph),
-        ("Multimodal_EEG+Periph", X_multi),
+        ("Peripheral_no_Gaze", X_periph_no_gaze),
+        ("Peripheral_with_Gaze", X_periph_with_gaze),
+        ("Multimodal_no_Gaze", X_multi_no_gaze),
+        ("Multimodal_with_Gaze", X_multi_with_gaze),
     ]
 
     splits = [
