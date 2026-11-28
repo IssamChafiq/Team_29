@@ -617,7 +617,7 @@ def process(data_dir: Path, out_dir: Path) -> None:
     )
 
     modalities = [
-        ("EEG_only", X_eeg),
+        #("EEG_only", X_eeg),
         #("Peripheral_no_Gaze", X_periph_no_gaze),
         #("Peripheral_with_Gaze", X_periph_with_gaze),
         ("Multimodal_no_Gaze", X_multi_no_gaze),
@@ -627,14 +627,14 @@ def process(data_dir: Path, out_dir: Path) -> None:
     splits = [
         ("Cross-Subject (Videos partagees)", df_trials["participant_id"].to_numpy()),
         ("Cross-Video (Videos inedites)", df_trials["video"].to_numpy()),
-        ("Cross-Theme (Themes inedits)", df_trials["video_theme"].to_numpy()),
+        #("Cross-Theme (Themes inedits)", df_trials["video_theme"].to_numpy()),
     ]
 
     adv_configs = [
         ("MLP_Standard", 0.0),
-        ("DANN_Medium_0.08", 0.08),
+        #("DANN_Medium_0.08", 0.08),
         ("DANN_Medium_0.15", 0.15),
-        ("DANN_Medium_0.15", 0.2),
+        ("DANN_Medium_0.2", 0.2),
         ("DANN_Large_0.3", 0.3),
     ]
 
