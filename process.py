@@ -439,11 +439,11 @@ class DomainAdversarialEmotionMLP(nn.Module):
             nn.Linear(in_dim, 256),
             nn.BatchNorm1d(256),
             nn.SiLU(),
-            nn.Dropout(0.45),
+            nn.Dropout(0), #45
             nn.Linear(256, 128),
             nn.BatchNorm1d(128),
             nn.SiLU(),
-            nn.Dropout(0.35),
+            nn.Dropout(0), #35
         )
         self.emotion_head = nn.Linear(128, n_classes)
 
@@ -727,8 +727,9 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     adv_configs = [
         ("MLP_Standard", 0.0),
-        ("DANN_Light_0.03", 0.03),
         ("DANN_Medium_0.08", 0.08),
+        ("DANN_Medium_0.15", 0.15),
+        ("DANN_Large_0.3", 0.3),
     ]
 
     # NO DANN HERE
