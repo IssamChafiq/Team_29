@@ -388,25 +388,6 @@ def extract_session_features(
 
     return extracted_trials
 
-
-class EmotionMLP(nn.Module):
-    def __init__(self, in_dim: int, n_classes: int):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(in_dim, 256),
-            nn.BatchNorm1d(256),
-            nn.SiLU(),
-            nn.Dropout(0.45),
-            nn.Linear(256, 128),
-            nn.BatchNorm1d(128),
-            nn.SiLU(),
-            nn.Dropout(0.35),
-            nn.Linear(128, n_classes),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
-
 class GradientReversalFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, alpha: float) -> torch.Tensor:
@@ -433,17 +414,17 @@ class DomainAdversarialEmotionMLP(nn.Module):
     Punit l'encodeur s'il encode l'identité de la vidéo plutôt que l'état physiologique.
     """
 
-    def __init__(self, in_dim: int, n_classes: int, n_videos: int):
+    def __init__(self, in_dim: int, n_classes: int, n_videos: int, drop1: float = 0.45, drop2: float = 0.35):
         super().__init__()
         self.encoder = nn.Sequential(
             nn.Linear(in_dim, 256),
             nn.BatchNorm1d(256),
             nn.SiLU(),
-            nn.Dropout(0), #45
+            nn.Dropout(drop1), #0.45
             nn.Linear(256, 128),
             nn.BatchNorm1d(128),
             nn.SiLU(),
-            nn.Dropout(0), #35
+            nn.Dropout(drop2), #0.35
         )
         self.emotion_head = nn.Linear(128, n_classes)
 
@@ -461,84 +442,6 @@ class DomainAdversarialEmotionMLP(nn.Module):
         vid_logits = self.video_adversary(self.grl(h))
         return emo_logits, vid_logits
 
-
-def evaluate_split(
-    X: np.ndarray,
-    y: np.ndarray,
-    groups: np.ndarray,
-    is_concordant: np.ndarray,
-    task_name: str,
-    split_name: str,
-    continuous_target: bool = False,
-) -> dict:
-    """Évalue un MLP sur GPU. Si continuous_target=True (Valence/Arousal), binarise via la médiane du train."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    gkf = GroupKFold(n_splits=5)
-
-    if continuous_target:
-        valid_mask = ~np.isnan(y)
-        X, y, groups, is_concordant = (
-            X[valid_mask], y[valid_mask], groups[valid_mask], is_concordant[valid_mask]
-        )
-        oof_true = np.empty(len(y), dtype=int)
-        oof_pred = np.empty(len(y), dtype=int)
-        n_classes = 2
-    else:
-        classes, y_int = np.unique(y, return_inverse=True)
-        n_classes = len(classes)
-        oof_true = y_int
-        oof_pred = np.empty_like(y_int)
-
-    for fold, (train_idx, test_idx) in enumerate(gkf.split(X, y, groups)):
-        scaler = StandardScaler()
-        X_tr = scaler.fit_transform(X[train_idx])
-        X_te = scaler.transform(X[test_idx])
-
-        if continuous_target:
-            # Seuil médian calculé strictement sur le train pour éviter toute fuite de données
-            thresh = np.median(y[train_idx])
-            y_tr_fold = (y[train_idx] >= thresh).astype(int)
-            oof_true[test_idx] = (y[test_idx] >= thresh).astype(int)
-        else:
-            y_tr_fold = y_int[train_idx]
-
-        torch.manual_seed(42 + fold)
-        model = EmotionMLP(X.shape[1], n_classes).to(device)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=25)
-        criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
-
-        train_ds = TensorDataset(
-            torch.tensor(X_tr, dtype=torch.float32),
-            torch.tensor(y_tr_fold, dtype=torch.long),
-        )
-        train_loader = DataLoader(train_ds, batch_size=256, shuffle=True)
-
-        model.train()
-        for _ in range(25):
-            for bx, by in train_loader:
-                bx, by = bx.to(device), by.to(device)
-                optimizer.zero_grad()
-                loss = criterion(model(bx), by)
-                loss.backward()
-                optimizer.step()
-            scheduler.step()
-
-        model.eval()
-        with torch.no_grad():
-            logits = model(torch.tensor(X_te, dtype=torch.float32, device=device))
-            oof_pred[test_idx] = logits.argmax(dim=1).cpu().numpy()
-
-    return {
-        "task": task_name,
-        "split_strategy": split_name,
-        "n_trials": len(oof_true),
-        "accuracy_overall_pct": round(float(accuracy_score(oof_true, oof_pred)) * 100, 2),
-        "balanced_acc_overall_pct": round(float(balanced_accuracy_score(oof_true, oof_pred)) * 100, 2),
-        "accuracy_concordant_pct": round(float(accuracy_score(oof_true[is_concordant], oof_pred[is_concordant])) * 100, 2),
-        "accuracy_discordant_pct": round(float(accuracy_score(oof_true[~is_concordant], oof_pred[~is_concordant])) * 100, 2),
-    }
-
 def evaluate_adversarial_split(
     X: np.ndarray,
     y: np.ndarray,
@@ -549,6 +452,8 @@ def evaluate_adversarial_split(
     split_name: str,
     continuous_target: bool = False,
     adv_weight: float = 0.2,
+    drop1: float = 0.45,
+    drop2: float = 0.35
 ) -> dict:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     gkf = GroupKFold(n_splits=5)
@@ -586,7 +491,7 @@ def evaluate_adversarial_split(
         n_train_videos = int(vid_tr_int.max()) + 1
 
         torch.manual_seed(42 + fold)
-        model = DomainAdversarialEmotionMLP(X.shape[1], n_classes, n_train_videos).to(device)
+        model = DomainAdversarialEmotionMLP(X.shape[1], n_classes, n_train_videos, drop1=drop1, drop2=drop2).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=n_epochs)
         crit_emo = nn.CrossEntropyLoss(label_smoothing=0.05)
@@ -729,7 +634,14 @@ def process(data_dir: Path, out_dir: Path) -> None:
         ("MLP_Standard", 0.0),
         ("DANN_Medium_0.08", 0.08),
         ("DANN_Medium_0.15", 0.15),
+        ("DANN_Medium_0.15", 0.2),
         ("DANN_Large_0.3", 0.3),
+    ]
+
+    dropout_configs = [
+        ("Drop_Low_0.25_0.15", 0.25, 0.15),
+        ("Drop_Med_0.45_0.35", 0.45, 0.35),
+        ("Drop_High_0.60_0.45", 0.60, 0.45),
     ]
 
     # NO DANN HERE
@@ -744,27 +656,31 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     results = []
     for model_label, adv_w in adv_configs:
-        for task_name, y_target, is_cont in tasks:
-            for mod_name, X_mod in modalities:
-                for split_name, grp in splits:
-                    print(
-                        f"      -> [{model_label}] | [{task_name}] | [{mod_name}] | [{split_name}]...",
-                        flush=True,
-                    )
-                    res = evaluate_adversarial_split(
-                        X_mod,
-                        y_target,
-                        video_ids,
-                        grp,
-                        is_conc,
-                        task_name,
-                        split_name,
-                        continuous_target=is_cont,
-                        adv_weight=adv_w,
-                    )
-                    res["model"] = model_label
-                    res["modality"] = mod_name
-                    results.append(res)
+        for drop_label, drop1, drop2 in dropout_configs:
+            for task_name, y_target, is_cont in tasks:
+                for mod_name, X_mod in modalities:
+                    for split_name, grp in splits:
+                        print(
+                            f"      -> [{model_label}] | [{task_name}] | [{mod_name}] | [{split_name}]...",
+                            flush=True,
+                        )
+                        res = evaluate_adversarial_split(
+                            X_mod,
+                            y_target,
+                            video_ids,
+                            grp,
+                            is_conc,
+                            task_name,
+                            split_name,
+                            continuous_target=is_cont,
+                            adv_weight=adv_w,
+                            drop1=drop1,
+                            drop2=drop2,
+                        )
+                        res["model"] = model_label
+                        res["dropout"] = drop_label
+                        res["modality"] = mod_name
+                        results.append(res)
 
     results_df = pd.DataFrame(results)
     # Réordonner les colonnes pour mettre 'modality' en premier
