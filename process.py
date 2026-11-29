@@ -654,8 +654,8 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     adv_configs = [
         ("MLP_Standard", 0.0),
-        ("DANN_Medium_0.15", 0.15),
-        ("DANN_Large_0.3", 0.3),
+        #("DANN_Medium_0.15", 0.15),
+        #("DANN_Large_0.3", 0.3),
     ]
 
     dropout_configs = [
