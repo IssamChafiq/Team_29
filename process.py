@@ -5,6 +5,7 @@ dans un fichier unique process.py.
 import json
 import sys
 from pathlib import Path
+import time
 
 import numpy as np
 import pandas as pd
@@ -15,6 +16,15 @@ from sklearn.preprocessing import StandardScaler
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.feature_selection import SelectKBest, f_classif
+
+try:
+    import lightgbm as lgb
+    HAS_LGBM = True
+except ImportError:
+    HAS_LGBM = False
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "starting_notebooks"))
 from bdf_loader import load_bdf  # noqa: E402
@@ -96,7 +106,7 @@ def compute_eeg_affective_features(
 def _extract_ecg_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
     """Extrait BPM moyen, variabilité SDNN et tonus vagal RMSSD à partir des pics R."""
     valid = sig[~np.isnan(sig)]
-    if valid.size < int(2 * sfreq):
+    if valid.size < int(3 * sfreq):
         return np.zeros(4)
 
     # Filtrage passe-bande QRS (5-20 Hz) pour isoler les pics R
@@ -124,7 +134,7 @@ def _extract_ecg_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
 def _extract_gsr_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
     """Sépare composante tonique lente et réponse phasique rapide (SCR) de conductance cutanée."""
     valid = sig[~np.isnan(sig)]
-    if valid.size < int(2 * sfreq):  # abaissé de 3s à 2s pour accepter la fenêtre baseline de 4s
+    if valid.size < int(3 * sfreq):
         return np.zeros(5)
 
     tonic_med = np.median(valid)
@@ -137,9 +147,7 @@ def _extract_gsr_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
     phasic_max = np.max(phasic)
     peaks, _ = find_peaks(phasic, prominence=0.15, distance=int(1.0 * sfreq))
 
-    # Taux de pics par seconde
-    peak_rate = float(peaks.size) / (valid.size / sfreq)
-    return np.array([tonic_med, tonic_delta, phasic_std, phasic_max, peak_rate])
+    return np.array([tonic_med, tonic_delta, phasic_std, phasic_max, float(peaks.size)])
 
 
 def _extract_generic_autonomic(sig: np.ndarray) -> np.ndarray:
@@ -165,7 +173,7 @@ def _extract_gaze_entropy(gx: np.ndarray, gy: np.ndarray, sfreq: float, grid_siz
     sur une grille normalisée par essai (invariante à la position absolue à l'écran).
     """
     valid = (~np.isnan(gx)) & (~np.isnan(gy))
-    if np.sum(valid) < int(2 * sfreq):
+    if np.sum(valid) < int(3 * sfreq):
         return np.zeros(4)
 
     gx_v = gx[valid]
@@ -399,9 +407,7 @@ def extract_session_features(
             "rating_arousal": pd.to_numeric(row.get("rating_arousal", np.nan), errors="coerce"),
             "is_concordant": row["final_emotion_label"] == row["default_emotion_label"],
             "eeg_features": eeg_feat,
-            "eeg_delta_features": eeg_delta,
             "periph_features": periph_feat,
-            "periph_delta_features": periph_delta,
         })
 
     return extracted_trials
@@ -425,7 +431,7 @@ class GradientReversalLayer(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return GradientReversalFunction.apply(x, self.alpha)
 
-
+# DANN code (not used anymore but kept here in case i want to use it again)
 class DomainAdversarialEmotionMLP(nn.Module):
     """
     Encodeur partagé + tête d'émotion + discriminateur adversarial de vidéo (DANN).
@@ -460,6 +466,226 @@ class DomainAdversarialEmotionMLP(nn.Module):
         vid_logits = self.video_adversary(self.grl(h))
         return emo_logits, vid_logits
 
+class EmotionMLP(nn.Module):
+    """Perceptron multicouche régularisé pour la classification affective."""
+
+    def __init__(self, in_dim: int, n_classes: int, drop1: float = 0.45, drop2: float = 0.35):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, 256),
+            nn.BatchNorm1d(256),
+            nn.SiLU(),
+            nn.Dropout(drop1),
+            nn.Linear(256, 128),
+            nn.BatchNorm1d(128),
+            nn.SiLU(),
+            nn.Dropout(drop2),
+            nn.Linear(128, n_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+def _train_predict_mlp(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    X_te: np.ndarray,
+    n_classes: int,
+    seed: int,
+    drop1: float = 0.45,
+    drop2: float = 0.35,
+    n_epochs: int = 28,
+) -> np.ndarray:
+    """Entraîne un EmotionMLP sur GPU et retourne les probabilités prédites sur X_te."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(seed)
+
+    model = EmotionMLP(X_tr.shape[1], n_classes, drop1=drop1, drop2=drop2).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=n_epochs)
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+
+    train_ds = TensorDataset(
+        torch.tensor(X_tr, dtype=torch.float32),
+        torch.tensor(y_tr, dtype=torch.long),
+    )
+    train_loader = DataLoader(train_ds, batch_size=256, shuffle=True)
+
+    model.train()
+    for _ in range(n_epochs):
+        for bx, by in train_loader:
+            bx, by = bx.to(device), by.to(device)
+            optimizer.zero_grad()
+            loss = criterion(model(bx), by)
+            loss.backward()
+            optimizer.step()
+        scheduler.step()
+
+    model.eval()
+    with torch.no_grad():
+        logits = model(torch.tensor(X_te, dtype=torch.float32, device=device))
+        probs = torch.softmax(logits, dim=1).cpu().numpy()
+    return probs
+
+
+def _train_predict_gbdt(
+    X_tr: np.ndarray, y_tr: np.ndarray, X_te: np.ndarray, n_classes: int, seed: int
+) -> np.ndarray:
+    """Entraîne LightGBM (ou HistGradientBoosting en fallback) et retourne les probabilités."""
+    n_trees = 60 if n_classes > 2 else 150
+    if HAS_LGBM:
+        clf = lgb.LGBMClassifier(
+            objective="multiclass" if n_classes > 2 else "binary",
+            n_estimators=n_trees,
+            learning_rate=0.07,
+            num_leaves=15,
+            max_depth=4,
+            max_bin=63,
+            colsample_bytree=0.35,
+            subsample=0.8,
+            subsample_freq=1,
+            reg_alpha=2.0,
+            reg_lambda=10.0,
+            min_child_samples=40,
+            n_jobs=-1,
+            random_state=seed,
+            verbose=-1,
+        )
+    else:
+        clf = HistGradientBoostingClassifier(
+            max_iter=n_trees,
+            learning_rate=0.07,
+            max_leaf_nodes=15,
+            max_depth=4,
+            max_bins=63,
+            l2_regularization=10.0,
+            min_samples_leaf=40,
+            random_state=seed,
+        )
+    clf.fit(X_tr, y_tr)
+    return clf.predict_proba(X_te)
+
+
+def _train_predict_logreg(
+    X_tr: np.ndarray, y_tr: np.ndarray, X_te: np.ndarray, seed: int
+) -> np.ndarray:
+    """Entraîne une Régression Logistique fortement régularisée (L2)."""
+    clf = LogisticRegression(C=0.03, max_iter=500, random_state=seed)
+    clf.fit(X_tr, y_tr)
+    return clf.predict_proba(X_te)
+
+
+def normalize_ratings_per_subject(
+    ratings: np.ndarray, participant_ids: np.ndarray
+) -> np.ndarray:
+    """Centre les notes subjectives (Valence / Arousal) par participant."""
+    normed = np.full_like(ratings, np.nan, dtype=np.float64)
+    for pid in np.unique(participant_ids):
+        mask = (participant_ids == pid) & (~np.isnan(ratings))
+        if np.any(mask):
+            normed[mask] = ratings[mask] - np.median(ratings[mask])
+    return normed
+
+
+def evaluate_heterogeneous_ensemble(
+    X: np.ndarray,
+    y: np.ndarray,
+    groups: np.ndarray,
+    is_concordant: np.ndarray,
+    modality_name: str,
+    task_name: str,
+    split_name: str,
+    continuous_target: bool = False,
+) -> list[dict]:
+    """Évalue MLP, GBDT, LogReg L2 et leurs combinaisons sur les 5 plis GroupKFold."""
+    gkf = GroupKFold(n_splits=5)
+
+    if continuous_target:
+        valid_mask = ~np.isnan(y)
+        X, y, groups, is_concordant = (
+            X[valid_mask], y[valid_mask], groups[valid_mask], is_concordant[valid_mask]
+        )
+        oof_true = np.empty(len(y), dtype=int)
+        n_classes = 2
+    else:
+        classes, y_int = np.unique(y, return_inverse=True)
+        n_classes = len(classes)
+        oof_true = y_int
+
+    oof_probs_mlp_med = np.zeros((len(y), n_classes), dtype=np.float64)
+    oof_probs_mlp_low = np.zeros((len(y), n_classes), dtype=np.float64)
+    oof_probs_gbdt = np.zeros((len(y), n_classes), dtype=np.float64)
+    oof_probs_lr = np.zeros((len(y), n_classes), dtype=np.float64)
+
+    for fold, (train_idx, test_idx) in enumerate(gkf.split(X, y, groups)):
+        scaler = StandardScaler()
+        X_tr = scaler.fit_transform(X[train_idx])
+        X_te = scaler.transform(X[test_idx])
+
+        if continuous_target:
+            thresh = np.median(y[train_idx])
+            y_tr_fold = (y[train_idx] >= thresh).astype(int)
+            oof_true[test_idx] = (y[test_idx] >= thresh).astype(int)
+        else:
+            y_tr_fold = y_int[train_idx]
+
+        # Réduction rapide (top 200 features) uniquement pour GBDT et LogReg
+        k_best = min(200, X_tr.shape[1])
+        selector = SelectKBest(f_classif, k=k_best)
+        X_tr_sel = selector.fit_transform(X_tr, y_tr_fold)
+        X_te_sel = selector.transform(X_te)
+
+        seed = 42 + fold
+        oof_probs_mlp_med[test_idx] = _train_predict_mlp(
+            X_tr, y_tr_fold, X_te, n_classes, seed=seed, drop1=0.45, drop2=0.35
+        )
+        oof_probs_mlp_low[test_idx] = _train_predict_mlp(
+            X_tr, y_tr_fold, X_te, n_classes, seed=seed + 100, drop1=0.25, drop2=0.15
+        )
+        oof_probs_gbdt[test_idx] = _train_predict_gbdt(
+            X_tr_sel, y_tr_fold, X_te_sel, n_classes, seed=seed
+        )
+        oof_probs_lr[test_idx] = _train_predict_logreg(
+            X_tr_sel, y_tr_fold, X_te_sel, seed=seed
+        )
+
+    gbdt_tag = "LightGBM" if HAS_LGBM else "HistGBDT"
+    candidates = [
+        ("1_MLP_Med_0.45_0.35", oof_probs_mlp_med),
+        ("2_MLP_Low_0.25_0.15", oof_probs_mlp_low),
+        (f"3_{gbdt_tag}_Only", oof_probs_gbdt),
+        ("4_LogReg_L2_Only", oof_probs_lr),
+        (
+            f"5_Ens_MLP_Med(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
+            0.55 * oof_probs_mlp_med + 0.30 * oof_probs_gbdt + 0.15 * oof_probs_lr,
+        ),
+        (
+            f"6_Ens_DualMLP(0.50)+{gbdt_tag}(0.35)+LR(0.15)",
+            0.30 * oof_probs_mlp_med + 0.20 * oof_probs_mlp_low + 0.35 * oof_probs_gbdt + 0.15 * oof_probs_lr,
+        ),
+        (
+            f"7_Ens_Balanced_MLP_Low(0.50)+{gbdt_tag}(0.35)+LR(0.15)",
+            0.50 * oof_probs_mlp_low + 0.35 * oof_probs_gbdt + 0.15 * oof_probs_lr,
+        ),
+    ]
+
+    rows = []
+    for model_name, probs in candidates:
+        oof_pred = probs.argmax(axis=1)
+        rows.append({
+            "modality": modality_name,
+            "model": model_name,
+            "task": task_name,
+            "split_strategy": split_name,
+            "n_trials": len(oof_true),
+            "accuracy_overall_pct": round(float(accuracy_score(oof_true, oof_pred)) * 100, 2),
+            "balanced_acc_overall_pct": round(float(balanced_accuracy_score(oof_true, oof_pred)) * 100, 2),
+            "accuracy_concordant_pct": round(float(accuracy_score(oof_true[is_concordant], oof_pred[is_concordant])) * 100, 2),
+            "accuracy_discordant_pct": round(float(accuracy_score(oof_true[~is_concordant], oof_pred[~is_concordant])) * 100, 2),
+        })
+    return rows
+
+# DANN evaluate
 def evaluate_adversarial_split(
     X: np.ndarray,
     y: np.ndarray,
@@ -560,6 +786,7 @@ def evaluate_adversarial_split(
 
 def process(data_dir: Path, out_dir: Path) -> None:
     """Point d'entrée principal exécuté par le workflow HABS."""
+    t0 = time.perf_counter()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Chargement et nettoyage des annotations (gestion de TESTSUBJECT et outliers)
@@ -596,6 +823,8 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     if not all_records:
         raise RuntimeError("Aucun essai valide extrait. Vérifiez les chemins BDF / metadata.")
+    
+    print(f"Extraction BDF terminée en {time.perf_counter() - t0:.1f}s.", flush=True)
 
     df_trials = pd.DataFrame(all_records)
 
@@ -607,32 +836,28 @@ def process(data_dir: Path, out_dir: Path) -> None:
         & (df_trials["periph_features"].apply(len) == dim_periph)
     ].reset_index(drop=True)
 
-    # Construction des 3 matrices d'entrée (EEG seul, Périphérique seul, Fusion multimodale)
     X_eeg = np.vstack(df_trials["eeg_features"].to_numpy())
-    X_eeg_delta = np.vstack(df_trials["eeg_delta_features"].to_numpy())
     X_periph = np.vstack(df_trials["periph_features"].to_numpy())
-    X_periph_delta = np.vstack(df_trials["periph_delta_features"].to_numpy())
 
-    # 1. Sans baseline (référence actuelle : 13.85% Cross-Video)
-    X_multi_no_baseline = np.hstack([X_eeg, X_periph])
-
-    # 2. Avec soustraction de baseline (état absolu + réactivité nette stim - baseline)
-    X_multi_with_baseline = np.hstack([X_eeg, X_eeg_delta, X_periph, X_periph_delta])
-    # Optionnel : réactivité pure seule (delta uniquement)
-    X_multi_delta_only = np.hstack([X_eeg_delta, X_periph_delta])
+    X_multi = np.hstack([X_eeg, X_periph])
 
     y_emotion = df_trials["final_emotion"].to_numpy()
+    pids = df_trials["participant_id"].to_numpy()
+    y_valence_norm = normalize_ratings_per_subject(df_trials["rating_valence"].to_numpy(dtype=float), pids)
+    y_arousal_norm = normalize_ratings_per_subject(df_trials["rating_arousal"].to_numpy(dtype=float), pids)
     is_conc = df_trials["is_concordant"].to_numpy()
     video_ids = df_trials["video"].to_numpy()
 
     tasks = [
-        ("12_Emotions", y_emotion, False)
+        ("12_Emotions", y_emotion, False),
+        #("Valence_Binary_Norm", y_valence_norm, True),
+        #("Arousal_Binary_Norm", y_arousal_norm, True),
     ]
 
     print(
         f"\nDataset prêt : {len(df_trials)} essais | "
         f"EEG dim : {X_eeg.shape[1]} | Périph dim : {X_periph.shape[1]} | "
-        f"Multi dim : {X_multi_no_baseline.shape[1]}",
+        f"Multi dim : {X_multi.shape[1]}",
         flush=True,
     )
     print(
@@ -641,9 +866,7 @@ def process(data_dir: Path, out_dir: Path) -> None:
     )
 
     modalities = [
-        ("Multi_No_Baseline", X_multi_no_baseline),
-        ("Multi_With_Baseline_Concat", X_multi_with_baseline),
-        ("Multi_Delta_Only", X_multi_delta_only),
+        ("Multimodal", X_multi),
     ]
 
     splits = [
@@ -658,50 +881,37 @@ def process(data_dir: Path, out_dir: Path) -> None:
         #("DANN_Large_0.3", 0.3),
     ]
 
-    dropout_configs = [
-        ("Drop_Low_0.25_0.15", 0.25, 0.15),
-        ("Drop_Med_0.35_0.25", 0.35, 0.25),
-        ("Drop_High_0.45_0.35", 0.45, 0.35),
-    ]
 
     results = []
-    for model_label, adv_w in adv_configs:
-        for drop_label, drop1, drop2 in dropout_configs:
-            for task_name, y_target, is_cont in tasks:
-                for mod_name, X_mod in modalities:
-                    for split_name, grp in splits:
-                        print(
-                            f"      -> [{model_label}] | [{task_name}] | [{mod_name}] | [{split_name}]...",
-                            flush=True,
-                        )
-                        res = evaluate_adversarial_split(
-                            X_mod,
-                            y_target,
-                            video_ids,
-                            grp,
-                            is_conc,
-                            task_name,
-                            split_name,
-                            continuous_target=is_cont,
-                            adv_weight=adv_w,
-                            drop1=drop1,
-                            drop2=drop2,
-                        )
-                        res["model"] = model_label
-                        res["dropout"] = drop_label
-                        res["modality"] = mod_name
-                        results.append(res)
+    for task_name, y_target, is_cont in tasks:
+        for mod_name, X_mod in modalities:
+            for split_name, grp in splits:
+                print(
+                    f"      -> [{task_name}] | [{mod_name}] | [{split_name}]...",
+                    flush=True,
+                )
+                res = evaluate_heterogeneous_ensemble(
+                    X_mod,
+                    y_target,
+                    grp,
+                    is_conc,
+                    mod_name,
+                    task_name,
+                    split_name,
+                    continuous_target=is_cont,
+                )
+                results.extend(res)
 
     results_df = pd.DataFrame(results)
     # Réordonner les colonnes pour mettre 'modality' en premier
-    cols = ["modality"] + [c for c in results_df.columns if c != "modality"]
-    results_df = results_df[cols]
+    #cols = ["modality"] + [c for c in results_df.columns if c != "modality"]
+    #results_df = results_df[cols]
 
     print("\n--- RÉSULTATS COMPARATIFS PAR MODALITÉ ---", flush=True)
     print(results_df.to_string(index=False), flush=True)
 
     results_df.to_csv(out_dir / "habs_reproduction_results.csv", index=False)
     df_trials.drop(
-        columns=["eeg_features", "eeg_delta_features", "periph_features", "periph_delta_features"]
+        columns=["eeg_features", "periph_features"]
     ).to_csv(out_dir / "extracted_trials_metadata.csv", index=False)
     print(f"Fichiers sauvegardés dans {out_dir}.", flush=True)
