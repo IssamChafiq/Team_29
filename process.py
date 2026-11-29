@@ -100,6 +100,11 @@ def compute_eeg_affective_features(
     if asym_list:
         feats.append(np.concatenate(asym_list))
 
+    # Indexation dans FREQ_BANDS : 0=delta, 1=theta, 2=alpha, 3=beta, 4=gamma
+    theta_de, alpha_de, beta_de = de_first_list[1], de_first_list[2], de_first_list[3]
+    feats.append(beta_de - alpha_de)   # Ratio log-puissance Beta / Alpha (arousal)
+    feats.append(theta_de - beta_de)   # Ratio log-puissance Theta / Beta (contrôle exécutif)
+
     return np.nan_to_num(np.concatenate(feats), nan=0.0, posinf=0.0, neginf=0.0)
 
 
@@ -128,7 +133,8 @@ def _extract_ecg_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
     sdnn = np.std(rr_s) * 1000.0  # en ms
     rmssd = np.sqrt(np.mean(np.diff(rr_s) ** 2)) * 1000.0  # en ms (marqueur parasympathique)
     bpm_delta = (60.0 / np.mean(rr_s[len(rr_s) // 2 :])) - (60.0 / np.mean(rr_s[: len(rr_s) // 2]))
-    return np.array([bpm_mean, sdnn, rmssd, bpm_delta])
+    pnn50 = float(np.mean(np.abs(np.diff(rr_s)) > 0.05)) * 100.0
+    return np.array([bpm_mean, sdnn, rmssd, bpm_delta, pnn50])
 
 
 def _extract_gsr_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
@@ -532,15 +538,15 @@ def _train_predict_gbdt(
     X_tr: np.ndarray, y_tr: np.ndarray, X_te: np.ndarray, n_classes: int, seed: int
 ) -> np.ndarray:
     """Entraîne LightGBM (ou HistGradientBoosting en fallback) et retourne les probabilités."""
-    n_trees = 60 if n_classes > 2 else 150
+    n_trees = 220 if n_classes > 2 else 300
     if HAS_LGBM:
         clf = lgb.LGBMClassifier(
             objective="multiclass" if n_classes > 2 else "binary",
             n_estimators=n_trees,
-            learning_rate=0.07,
+            learning_rate=0.04,
             num_leaves=15,
             max_depth=4,
-            max_bin=63,
+            max_bin=127,
             colsample_bytree=0.35,
             subsample=0.8,
             subsample_freq=1,
@@ -554,10 +560,10 @@ def _train_predict_gbdt(
     else:
         clf = HistGradientBoostingClassifier(
             max_iter=n_trees,
-            learning_rate=0.07,
+            learning_rate=0.04,
             max_leaf_nodes=15,
             max_depth=4,
-            max_bins=63,
+            max_bins=127,
             l2_regularization=10.0,
             min_samples_leaf=40,
             random_state=seed,
@@ -567,10 +573,10 @@ def _train_predict_gbdt(
 
 
 def _train_predict_logreg(
-    X_tr: np.ndarray, y_tr: np.ndarray, X_te: np.ndarray, seed: int
+    X_tr: np.ndarray, y_tr: np.ndarray, X_te: np.ndarray, seed: int, C: float = 0.03
 ) -> np.ndarray:
     """Entraîne une Régression Logistique fortement régularisée (L2)."""
-    clf = LogisticRegression(C=0.03, max_iter=500, random_state=seed)
+    clf = LogisticRegression(C=C, max_iter=600, random_state=seed)
     clf.fit(X_tr, y_tr)
     return clf.predict_proba(X_te)
 
@@ -612,10 +618,12 @@ def evaluate_heterogeneous_ensemble(
         n_classes = len(classes)
         oof_true = y_int
 
+    oof_probs_mlp_high = np.zeros((len(y), n_classes), dtype=np.float64)
     oof_probs_mlp_med = np.zeros((len(y), n_classes), dtype=np.float64)
     oof_probs_mlp_low = np.zeros((len(y), n_classes), dtype=np.float64)
     oof_probs_gbdt = np.zeros((len(y), n_classes), dtype=np.float64)
-    oof_probs_lr = np.zeros((len(y), n_classes), dtype=np.float64)
+    oof_probs_lr_strong = np.zeros((len(y), n_classes), dtype=np.float64)
+    oof_probs_lr_med = np.zeros((len(y), n_classes), dtype=np.float64)
 
     for fold, (train_idx, test_idx) in enumerate(gkf.split(X, y, groups)):
         scaler = StandardScaler()
@@ -629,13 +637,16 @@ def evaluate_heterogeneous_ensemble(
         else:
             y_tr_fold = y_int[train_idx]
 
-        # Réduction rapide (top 200 features) uniquement pour GBDT et LogReg
-        k_best = min(200, X_tr.shape[1])
+        # Réduction rapide (top 500 features) uniquement pour GBDT et LogReg
+        k_best = min(500, X_tr.shape[1])
         selector = SelectKBest(f_classif, k=k_best)
         X_tr_sel = selector.fit_transform(X_tr, y_tr_fold)
         X_te_sel = selector.transform(X_te)
 
         seed = 42 + fold
+        oof_probs_mlp_high[test_idx] = _train_predict_mlp(
+            X_tr, y_tr_fold, X_te, n_classes, seed=seed + 200, drop1=0.55, drop2=0.45
+        )
         oof_probs_mlp_med[test_idx] = _train_predict_mlp(
             X_tr, y_tr_fold, X_te, n_classes, seed=seed, drop1=0.45, drop2=0.35
         )
@@ -645,27 +656,73 @@ def evaluate_heterogeneous_ensemble(
         oof_probs_gbdt[test_idx] = _train_predict_gbdt(
             X_tr_sel, y_tr_fold, X_te_sel, n_classes, seed=seed
         )
-        oof_probs_lr[test_idx] = _train_predict_logreg(
-            X_tr_sel, y_tr_fold, X_te_sel, seed=seed
+        oof_probs_lr_strong[test_idx] = _train_predict_logreg(
+            X_tr_sel, y_tr_fold, X_te_sel, seed=seed, C=0.03
+        )
+        oof_probs_lr_med[test_idx] = _train_predict_logreg(
+            X_tr_sel, y_tr_fold, X_te_sel, seed=seed, C=0.10
         )
 
     gbdt_tag = "LightGBM" if HAS_LGBM else "HistGBDT"
     candidates = [
-        ("1_MLP_Med_0.45_0.35", oof_probs_mlp_med),
-        ("2_MLP_Low_0.25_0.15", oof_probs_mlp_low),
-        (f"3_{gbdt_tag}_Only", oof_probs_gbdt),
-        ("4_LogReg_L2_Only", oof_probs_lr),
+        ("1_MLP_High_0.55_0.45", oof_probs_mlp_high),
+        ("2_MLP_Med_0.45_0.35", oof_probs_mlp_med),
+        ("3_MLP_Low_0.25_0.15", oof_probs_mlp_low),
+        (f"4_{gbdt_tag}_Only", oof_probs_gbdt),
+        ("5_LogReg_L2_C0.03", oof_probs_lr_strong),
+        ("6_LogReg_L2_C0.10", oof_probs_lr_med),
         (
-            f"5_Ens_MLP_Med(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
-            0.55 * oof_probs_mlp_med + 0.30 * oof_probs_gbdt + 0.15 * oof_probs_lr,
+            f"7_Ens_TriMLP(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
+            0.20 * oof_probs_mlp_high
+            + 0.20 * oof_probs_mlp_med
+            + 0.15 * oof_probs_mlp_low
+            + 0.30 * oof_probs_gbdt
+            + 0.15 * oof_probs_lr_strong,
         ),
         (
-            f"6_Ens_DualMLP(0.50)+{gbdt_tag}(0.35)+LR(0.15)",
-            0.30 * oof_probs_mlp_med + 0.20 * oof_probs_mlp_low + 0.35 * oof_probs_gbdt + 0.15 * oof_probs_lr,
+            f"8_Ens_TriMLP(0.65)+{gbdt_tag}(0.20)+LR(0.15)",
+            0.25 * oof_probs_mlp_high
+            + 0.25 * oof_probs_mlp_med
+            + 0.15 * oof_probs_mlp_low
+            + 0.20 * oof_probs_gbdt
+            + 0.15 * oof_probs_lr_strong,
         ),
         (
-            f"7_Ens_Balanced_MLP_Low(0.50)+{gbdt_tag}(0.35)+LR(0.15)",
-            0.50 * oof_probs_mlp_low + 0.35 * oof_probs_gbdt + 0.15 * oof_probs_lr,
+            f"9_Ens_HighMedMLP(0.60)+{gbdt_tag}(0.25)+LR(0.15)",
+            0.30 * oof_probs_mlp_high
+            + 0.30 * oof_probs_mlp_med
+            + 0.25 * oof_probs_gbdt
+            + 0.15 * oof_probs_lr_strong,
+        ),
+        (
+            f"10_Ens_CrossSubj_Opt_MLP(0.40)+{gbdt_tag}(0.30)+DualLR(0.30)",
+            0.25 * oof_probs_mlp_high
+            + 0.15 * oof_probs_mlp_med
+            + 0.30 * oof_probs_gbdt
+            + 0.15 * oof_probs_lr_strong
+            + 0.15 * oof_probs_lr_med,
+        ),
+        (
+            f"11_GeomMean_TriMLP(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
+            np.exp(
+                0.20 * np.log(np.clip(oof_probs_mlp_high, 1e-7, 1.0))
+                + 0.20 * np.log(np.clip(oof_probs_mlp_med, 1e-7, 1.0))
+                + 0.15 * np.log(np.clip(oof_probs_mlp_low, 1e-7, 1.0))
+                + 0.30 * np.log(np.clip(oof_probs_gbdt, 1e-7, 1.0))
+                + 0.15 * np.log(np.clip(oof_probs_lr_strong, 1e-7, 1.0))
+            ),
+        ),
+        (
+            f"12_Ens_MLP_Med(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
+            0.55 * oof_probs_mlp_med + 0.30 * oof_probs_gbdt + 0.15 * oof_probs_lr_strong,
+        ),
+        (
+            f"13_Ens_DualMLP(0.50)+{gbdt_tag}(0.35)+LR(0.15)",
+            0.30 * oof_probs_mlp_med + 0.20 * oof_probs_mlp_low + 0.35 * oof_probs_gbdt + 0.15 * oof_probs_lr_strong,
+        ),
+        (
+            f"14_Ens_Balanced_MLP_Low(0.50)+{gbdt_tag}(0.35)+LR(0.15)",
+            0.50 * oof_probs_mlp_low + 0.35 * oof_probs_gbdt + 0.15 * oof_probs_lr_strong,
         ),
     ]
 
