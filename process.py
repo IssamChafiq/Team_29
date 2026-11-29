@@ -96,7 +96,7 @@ def compute_eeg_affective_features(
 def _extract_ecg_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
     """Extrait BPM moyen, variabilité SDNN et tonus vagal RMSSD à partir des pics R."""
     valid = sig[~np.isnan(sig)]
-    if valid.size < int(3 * sfreq):
+    if valid.size < int(2 * sfreq):
         return np.zeros(4)
 
     # Filtrage passe-bande QRS (5-20 Hz) pour isoler les pics R
@@ -124,22 +124,22 @@ def _extract_ecg_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
 def _extract_gsr_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
     """Sépare composante tonique lente et réponse phasique rapide (SCR) de conductance cutanée."""
     valid = sig[~np.isnan(sig)]
-    if valid.size < int(3 * sfreq):
+    if valid.size < int(2 * sfreq):  # abaissé de 3s à 2s pour accepter la fenêtre baseline de 4s
         return np.zeros(5)
 
-    # Composante tonique (niveau de fond) et pente
     tonic_med = np.median(valid)
     half = valid.size // 2
     tonic_delta = np.median(valid[half:]) - np.median(valid[:half])
 
-    # Composante phasique (SCR > 0.05 Hz)
     sos_hp = butter(2, 0.05, btype="highpass", fs=sfreq, output="sos")
     phasic = sosfiltfilt(sos_hp, valid)
     phasic_std = np.std(phasic)
     phasic_max = np.max(phasic)
     peaks, _ = find_peaks(phasic, prominence=0.15, distance=int(1.0 * sfreq))
 
-    return np.array([tonic_med, tonic_delta, phasic_std, phasic_max, float(peaks.size)])
+    # Taux de pics par seconde
+    peak_rate = float(peaks.size) / (valid.size / sfreq)
+    return np.array([tonic_med, tonic_delta, phasic_std, phasic_max, peak_rate])
 
 
 def _extract_generic_autonomic(sig: np.ndarray) -> np.ndarray:
@@ -294,14 +294,14 @@ def extract_session_features(
     )
     periph_chans = sorted(channels.loc[is_periph_type & is_not_status & is_autonomic, "bdf_label"].tolist())
 
-    # 2. Canaux de coordonnées du regard (Gaze X et Gaze Y) pour l'étude d'ablation
-    is_gaze_xy = (
-        is_periph_type
-        & is_not_status
-        & lbl_lower.str.contains("gaze|eye_x|eye_y|pos_x|pos_y", na=False)
-        & (~lbl_lower.str.contains("pupil", na=False))
-    )
-    gaze_chans = sorted(channels.loc[is_gaze_xy, "bdf_label"].tolist())
+    # 2. Canaux de coordonnées du regard (Gaze X et Gaze Y) pour l'étude d'ablation (removed for now)
+    #is_gaze_xy = (
+    #    is_periph_type
+    #    & is_not_status
+    #    & lbl_lower.str.contains("gaze|eye_x|eye_y|pos_x|pos_y", na=False)
+    #    & (~lbl_lower.str.contains("pupil", na=False))
+    #)
+    #gaze_chans = sorted(channels.loc[is_gaze_xy, "bdf_label"].tolist())
 
     # Chargement et normalisation des matrices
     if periph_chans:
@@ -312,20 +312,20 @@ def extract_session_features(
     else:
         periph_matrix = np.empty((0, eeg_matrix.shape[1]))
 
-    if len(gaze_chans) >= 2:
-        # On prend la première paire (X, Y) disponible (ou moyenne binoculaire si 4 canaux)
-        x_chans = [c for c in gaze_chans if "x" in c.lower()]
-        y_chans = [c for c in gaze_chans if "y" in c.lower()]
-        if x_chans and y_chans:
-            gx_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in x_chans]), axis=0)
-            gy_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in y_chans]), axis=0)
-            # Normalisation par session pour ramener à la résolution d'écran
-            gx_sig = (gx_sig - np.nanmean(gx_sig)) / (np.nanstd(gx_sig) + 1e-8)
-            gy_sig = (gy_sig - np.nanmean(gy_sig)) / (np.nanstd(gy_sig) + 1e-8)
-        else:
-            gx_sig, gy_sig = None, None
-    else:
-        gx_sig, gy_sig = None, None
+    #if len(gaze_chans) >= 2:
+    #    # On prend la première paire (X, Y) disponible (ou moyenne binoculaire si 4 canaux)
+    #    x_chans = [c for c in gaze_chans if "x" in c.lower()]
+    #    y_chans = [c for c in gaze_chans if "y" in c.lower()]
+    #    if x_chans and y_chans:
+    #        gx_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in x_chans]), axis=0)
+    #        gy_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in y_chans]), axis=0)
+    #        # Normalisation par session pour ramener à la résolution d'écran
+    #        gx_sig = (gx_sig - np.nanmean(gx_sig)) / (np.nanstd(gx_sig) + 1e-8)
+    #        gy_sig = (gy_sig - np.nanmean(gy_sig)) / (np.nanstd(gy_sig) + 1e-8)
+    #    else:
+    #        gx_sig, gy_sig = None, None
+    #else:
+    #    gx_sig, gy_sig = None, None
 
     n_total_samples = eeg_matrix.shape[1]
     extracted_trials = []
@@ -365,11 +365,28 @@ def extract_session_features(
             periph_matrix[:, start_idx:end_idx], periph_chans, sfreq
         )
 
-        gaze_feat = (
-            _extract_gaze_entropy(gx_sig[start_idx:end_idx], gy_sig[start_idx:end_idx], sfreq)
-            if gx_sig is not None
-            else np.zeros(4)
-        )
+        base_end_idx = int(round(onset_rel_s * sfreq))
+        base_start_idx = max(0, base_end_idx - int(round(4.0 * sfreq)))
+
+        if (base_end_idx - base_start_idx) >= int(round(2.0 * sfreq)):
+            eeg_base = compute_eeg_affective_features(
+                eeg_matrix[:, base_start_idx:base_end_idx], sfreq, eeg_chans
+            )
+            periph_base = compute_domain_peripheral_features(
+                periph_matrix[:, base_start_idx:base_end_idx], periph_chans, sfreq
+            )
+            eeg_delta = (eeg_feat - eeg_base) if eeg_base.shape == eeg_feat.shape else np.zeros_like(eeg_feat)
+            periph_delta = (periph_feat - periph_base) if periph_base.shape == periph_feat.shape else np.zeros_like(periph_feat)
+        else:
+            # Fallback propre si l'enregistrement commence juste avant le 1er essai
+            eeg_delta = np.zeros_like(eeg_feat)
+            periph_delta = np.zeros_like(periph_feat)
+
+        #gaze_feat = (
+        #    _extract_gaze_entropy(gx_sig[start_idx:end_idx], gy_sig[start_idx:end_idx], sfreq)
+        #    if gx_sig is not None
+        #    else np.zeros(4)
+        #)
 
         extracted_trials.append({
             "participant_id": participant_id,
@@ -382,8 +399,9 @@ def extract_session_features(
             "rating_arousal": pd.to_numeric(row.get("rating_arousal", np.nan), errors="coerce"),
             "is_concordant": row["final_emotion_label"] == row["default_emotion_label"],
             "eeg_features": eeg_feat,
+            "eeg_delta_features": eeg_delta,
             "periph_features": periph_feat,
-            "gaze_features": gaze_feat,
+            "periph_delta_features": periph_delta,
         })
 
     return extracted_trials
@@ -591,12 +609,17 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     # Construction des 3 matrices d'entrée (EEG seul, Périphérique seul, Fusion multimodale)
     X_eeg = np.vstack(df_trials["eeg_features"].to_numpy())
-    X_periph_no_gaze = np.vstack(df_trials["periph_features"].to_numpy())
-    X_gaze = np.vstack(df_trials["gaze_features"].to_numpy())
+    X_eeg_delta = np.vstack(df_trials["eeg_delta_features"].to_numpy())
+    X_periph = np.vstack(df_trials["periph_features"].to_numpy())
+    X_periph_delta = np.vstack(df_trials["periph_delta_features"].to_numpy())
 
-    X_periph_with_gaze = np.hstack([X_periph_no_gaze, X_gaze])
-    X_multi_no_gaze = np.hstack([X_eeg, X_periph_no_gaze])
-    X_multi_with_gaze = np.hstack([X_eeg, X_periph_no_gaze, X_gaze])
+    # 1. Sans baseline (référence actuelle : 13.85% Cross-Video)
+    X_multi_no_baseline = np.hstack([X_eeg, X_periph])
+
+    # 2. Avec soustraction de baseline (état absolu + réactivité nette stim - baseline)
+    X_multi_with_baseline = np.hstack([X_eeg, X_eeg_delta, X_periph, X_periph_delta])
+    # Optionnel : réactivité pure seule (delta uniquement)
+    X_multi_delta_only = np.hstack([X_eeg_delta, X_periph_delta])
 
     y_emotion = df_trials["final_emotion"].to_numpy()
     is_conc = df_trials["is_concordant"].to_numpy()
@@ -608,7 +631,8 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     print(
         f"\nDataset prêt : {len(df_trials)} essais | "
-        f"EEG: {X_eeg.shape[1]} feats | Periph no Gaze: {X_periph_no_gaze.shape[1]} feats | Multi no Gaze: {X_multi_no_gaze.shape[1]} feats | Multi with Gaze: {X_multi_with_gaze.shape[1]} feats",
+        f"EEG dim : {X_eeg.shape[1]} | Périph dim : {X_periph.shape[1]} | "
+        f"Multi dim : {X_multi_no_baseline.shape[1]}",
         flush=True,
     )
     print(
@@ -617,11 +641,9 @@ def process(data_dir: Path, out_dir: Path) -> None:
     )
 
     modalities = [
-        #("EEG_only", X_eeg),
-        #("Peripheral_no_Gaze", X_periph_no_gaze),
-        #("Peripheral_with_Gaze", X_periph_with_gaze),
-        ("Multimodal_no_Gaze", X_multi_no_gaze),
-        ("Multimodal_with_Gaze", X_multi_with_gaze),
+        ("Multi_No_Baseline", X_multi_no_baseline),
+        ("Multi_With_Baseline_Concat", X_multi_with_baseline),
+        ("Multi_Delta_Only", X_multi_delta_only),
     ]
 
     splits = [
@@ -632,27 +654,15 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     adv_configs = [
         ("MLP_Standard", 0.0),
-        #("DANN_Medium_0.08", 0.08),
         ("DANN_Medium_0.15", 0.15),
-        ("DANN_Medium_0.2", 0.2),
         ("DANN_Large_0.3", 0.3),
     ]
 
     dropout_configs = [
         ("Drop_Low_0.25_0.15", 0.25, 0.15),
-        ("Drop_Med_0.45_0.35", 0.45, 0.35),
-        ("Drop_High_0.60_0.45", 0.60, 0.45),
+        ("Drop_Med_0.35_0.25", 0.35, 0.25),
+        ("Drop_High_0.45_0.35", 0.45, 0.35),
     ]
-
-    # NO DANN HERE
-    #results = []
-    #for task_name, y_target, is_cont in tasks:
-    #    for mod_name, X_mod in modalities:
-    #        for split_name, grp in splits:
-    #            print(f"      -> [{task_name}] | [{mod_name}] | [{split_name}]...", flush=True)
-    #            res = evaluate_split(X_mod, y_target, grp, is_conc, task_name, split_name, is_cont)
-    #            res["modality"] = mod_name
-    #            results.append(res)
 
     results = []
     for model_label, adv_w in adv_configs:
@@ -691,7 +701,7 @@ def process(data_dir: Path, out_dir: Path) -> None:
     print(results_df.to_string(index=False), flush=True)
 
     results_df.to_csv(out_dir / "habs_reproduction_results.csv", index=False)
-    df_trials.drop(columns=["eeg_features", "periph_features"]).to_csv(
-        out_dir / "extracted_trials_metadata.csv", index=False
-    )
+    df_trials.drop(
+        columns=["eeg_features", "eeg_delta_features", "periph_features", "periph_delta_features"]
+    ).to_csv(out_dir / "extracted_trials_metadata.csv", index=False)
     print(f"Fichiers sauvegardés dans {out_dir}.", flush=True)
