@@ -318,14 +318,14 @@ def extract_session_features(
     )
     periph_chans = sorted(channels.loc[is_periph_type & is_not_status & is_autonomic, "bdf_label"].tolist())
 
-    # 2. Canaux de coordonnées du regard (Gaze X et Gaze Y) pour l'étude d'ablation
-    is_gaze_xy = (
-        is_periph_type
-        & is_not_status
-        & lbl_lower.str.contains("gaze|eye_x|eye_y|pos_x|pos_y", na=False)
-        & (~lbl_lower.str.contains("pupil", na=False))
-    )
-    gaze_chans = sorted(channels.loc[is_gaze_xy, "bdf_label"].tolist())
+    # 2. Canaux de coordonnées du regard (Gaze X et Gaze Y) pour l'étude d'ablation (removed for now)
+    #is_gaze_xy = (
+    #    is_periph_type
+    #    & is_not_status
+    #    & lbl_lower.str.contains("gaze|eye_x|eye_y|pos_x|pos_y", na=False)
+    #    & (~lbl_lower.str.contains("pupil", na=False))
+    #)
+    #gaze_chans = sorted(channels.loc[is_gaze_xy, "bdf_label"].tolist())
 
     # Chargement et normalisation des matrices
     if periph_chans:
@@ -336,20 +336,20 @@ def extract_session_features(
     else:
         periph_matrix = np.empty((0, eeg_matrix.shape[1]))
 
-    if len(gaze_chans) >= 2:
-        # On prend la première paire (X, Y) disponible (ou moyenne binoculaire si 4 canaux)
-        x_chans = [c for c in gaze_chans if "x" in c.lower()]
-        y_chans = [c for c in gaze_chans if "y" in c.lower()]
-        if x_chans and y_chans:
-            gx_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in x_chans]), axis=0)
-            gy_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in y_chans]), axis=0)
-            # Normalisation par session pour ramener à la résolution d'écran
-            gx_sig = (gx_sig - np.nanmean(gx_sig)) / (np.nanstd(gx_sig) + 1e-8)
-            gy_sig = (gy_sig - np.nanmean(gy_sig)) / (np.nanstd(gy_sig) + 1e-8)
-        else:
-            gx_sig, gy_sig = None, None
-    else:
-        gx_sig, gy_sig = None, None
+    #if len(gaze_chans) >= 2:
+    #    # On prend la première paire (X, Y) disponible (ou moyenne binoculaire si 4 canaux)
+    #    x_chans = [c for c in gaze_chans if "x" in c.lower()]
+    #    y_chans = [c for c in gaze_chans if "y" in c.lower()]
+    #    if x_chans and y_chans:
+    #        gx_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in x_chans]), axis=0)
+    #        gy_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in y_chans]), axis=0)
+    #        # Normalisation par session pour ramener à la résolution d'écran
+    #        gx_sig = (gx_sig - np.nanmean(gx_sig)) / (np.nanstd(gx_sig) + 1e-8)
+    #        gy_sig = (gy_sig - np.nanmean(gy_sig)) / (np.nanstd(gy_sig) + 1e-8)
+    #    else:
+    #        gx_sig, gy_sig = None, None
+    #else:
+    #    gx_sig, gy_sig = None, None
 
     n_total_samples = eeg_matrix.shape[1]
     extracted_trials = []
@@ -389,13 +389,11 @@ def extract_session_features(
             periph_matrix[:, start_idx:end_idx], periph_chans, sfreq
         )
 
-        gaze_feat = (
-            _extract_gaze_entropy(gx_sig[start_idx:end_idx], gy_sig[start_idx:end_idx], sfreq)
-            if gx_sig is not None
-            else np.zeros(4)
-        )
-
-        periph_feat = np.concatenate([periph_feat, gaze_feat])
+        #gaze_feat = (
+        #    _extract_gaze_entropy(gx_sig[start_idx:end_idx], gy_sig[start_idx:end_idx], sfreq)
+        #    if gx_sig is not None
+        #    else np.zeros(4)
+        #)
 
         extracted_trials.append({
             "participant_id": participant_id,
@@ -666,7 +664,7 @@ def evaluate_heterogeneous_ensemble(
             y_tr_fold = y_int[train_idx]
 
         # Réduction rapide (top 500 features) uniquement pour GBDT et LogReg
-        k_best = min(500, X_tr.shape[1])
+        k_best = min(700, X_tr.shape[1])
         selector = SelectKBest(f_classif, k=k_best)
         X_tr_sel = selector.fit_transform(X_tr, y_tr_fold)
         X_te_sel = selector.transform(X_te)
