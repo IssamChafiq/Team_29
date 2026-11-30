@@ -73,7 +73,7 @@ def compute_eeg_affective_features(
         if l in ch_to_idx and r in ch_to_idx
     ]
 
-    de_first_list, de_second_list, asym_list, corr_list = [], [], [], []
+    de_first_list, de_second_list, asym_list, corr_list, var_list = [], [], [], [], []
 
     for band_name, (low, high) in FREQ_BANDS.items():
         sos = butter(4, [low, high], btype="bandpass", fs=sfreq, output="sos")
@@ -82,6 +82,9 @@ def compute_eeg_affective_features(
         # Puissance et Differential Entropy sur la 1re et la 2e moitié de la fenêtre (5s + 5s)
         var_1 = np.var(filtered[:, :half], axis=1) + 1e-12
         var_2 = np.var(filtered[:, half:], axis=1) + 1e-12
+        var_total = 0.5 * (var_1 + var_2)
+        var_list.append(var_total)
+
         de_1 = 0.5 * np.log(2.0 * np.pi * np.e * var_1)
         de_2 = 0.5 * np.log(2.0 * np.pi * np.e * var_2)
 
@@ -114,6 +117,11 @@ def compute_eeg_affective_features(
     theta_de, alpha_de, beta_de = de_first_list[1], de_first_list[2], de_first_list[3]
     feats.append(beta_de - alpha_de)   # Ratio log-puissance Beta / Alpha (arousal)
     feats.append(theta_de - beta_de)   # Ratio log-puissance Theta / Beta (contrôle exécutif)
+
+    # Log-puissance relative par bande (normalisée par l'énergie totale 1-45 Hz)
+    total_power = np.sum(var_list, axis=0) + 1e-12
+    rel_power_list = [np.log(v / total_power + 1e-12) for v in var_list]
+    feats.append(np.concatenate(rel_power_list))
 
     return np.nan_to_num(np.concatenate(feats), nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -151,7 +159,7 @@ def _extract_gsr_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
     """Sépare composante tonique lente et réponse phasique rapide (SCR) de conductance cutanée."""
     valid = sig[~np.isnan(sig)]
     if valid.size < int(3 * sfreq):
-        return np.zeros(5)
+        return np.zeros(7)
 
     tonic_med = np.median(valid)
     half = valid.size // 2
@@ -163,14 +171,26 @@ def _extract_gsr_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
     phasic_max = np.max(phasic)
     peaks, _ = find_peaks(phasic, prominence=0.15, distance=int(1.0 * sfreq))
 
-    return np.array([tonic_med, tonic_delta, phasic_std, phasic_max, float(peaks.size)])
+    diff_gsr = np.diff(phasic) * sfreq
+    gsr_rise_rate = float(np.mean(np.maximum(0.0, diff_gsr)))  # Vitesse moyenne de montée SCR
+    gsr_peak_rise = float(np.percentile(np.maximum(0.0, diff_gsr), 95))  # Intensité des pics soudains
+
+    return np.array([
+        tonic_med,
+        tonic_delta,
+        phasic_std,
+        phasic_max,
+        float(peaks.size),
+        gsr_rise_rate,
+        gsr_peak_rise,
+    ])
 
 
 def _extract_generic_autonomic(sig: np.ndarray) -> np.ndarray:
     """Statistiques robustes aux légers décalages temporels (Pupille, Respiration)."""
     valid = sig[~np.isnan(sig)]
     if valid.size == 0:
-        return np.zeros(4)
+        return np.zeros(5)
 
     med = np.median(valid)
     q75, q25 = np.percentile(valid, [75, 25])
@@ -181,7 +201,11 @@ def _extract_generic_autonomic(sig: np.ndarray) -> np.ndarray:
     v1 = sig[:half][~np.isnan(sig[:half])]
     v2 = sig[half:][~np.isnan(sig[half:])]
     delta = (np.median(v2) - np.median(v1)) if (v1.size > 0 and v2.size > 0) else 0.0
-    return np.array([med, iqr, std, delta])
+
+    # Vitesse moyenne de montée (dilatation pupillaire / amplitude inspiratoire)
+    rise_vel = float(np.mean(np.maximum(0.0, np.diff(valid)))) if valid.size > 1 else 0.0
+
+    return np.array([med, iqr, std, delta, rise_vel])
 
 def _extract_gaze_entropy(gx: np.ndarray, gy: np.ndarray, sfreq: float, grid_size: int = 5) -> np.ndarray:
     """
@@ -664,10 +688,11 @@ def evaluate_heterogeneous_ensemble(
             y_tr_fold = y_int[train_idx]
 
         # Réduction rapide (top 500 features) uniquement pour GBDT et LogReg
-        k_best = min(700, X_tr.shape[1])
-        selector = SelectKBest(f_classif, k=k_best)
-        X_tr_sel = selector.fit_transform(X_tr, y_tr_fold)
-        X_te_sel = selector.transform(X_te)
+        # Not needed for now since it can run with all features.
+        #k_best = min(500, X_tr.shape[1])
+        #selector = SelectKBest(f_classif, k=k_best)
+        #X_tr_sel = selector.fit_transform(X_tr, y_tr_fold)
+        #X_te_sel = selector.transform(X_te)
 
         seed = 42 + fold
         oof_probs_mlp_high[test_idx] = _train_predict_mlp(
@@ -683,13 +708,13 @@ def evaluate_heterogeneous_ensemble(
             X_tr, y_tr_fold, X_te, n_classes, seed=seed + 300, drop1=0.45, drop2=0.35, arch="res_ln"
         )
         oof_probs_gbdt[test_idx] = _train_predict_gbdt(
-            X_tr_sel, y_tr_fold, X_te_sel, n_classes, seed=seed
+            X_tr, y_tr_fold, X_te, n_classes, seed=seed
         )
         oof_probs_lr_strongest[test_idx] = _train_predict_logreg(
-            X_tr_sel, y_tr_fold, X_te_sel, seed=seed, C=0.01
+            X_tr, y_tr_fold, X_te, seed=seed, C=0.01
         )
         oof_probs_lr_strong[test_idx] = _train_predict_logreg(
-            X_tr_sel, y_tr_fold, X_te_sel, seed=seed, C=0.03
+            X_tr, y_tr_fold, X_te, seed=seed, C=0.03
         )
 
     def _geom_blend(weights_and_probs: list[tuple[float, np.ndarray]]) -> np.ndarray:
