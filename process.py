@@ -688,11 +688,11 @@ def evaluate_heterogeneous_ensemble(
             y_tr_fold = y_int[train_idx]
 
         # Réduction rapide (top 500 features) uniquement pour GBDT et LogReg
-        # Not needed for now since it can run with all features.
-        #k_best = min(500, X_tr.shape[1])
-        #selector = SelectKBest(f_classif, k=k_best)
-        #X_tr_sel = selector.fit_transform(X_tr, y_tr_fold)
-        #X_te_sel = selector.transform(X_te)
+        k_best = min(1000, X_tr.shape[1])
+
+        selector = SelectKBest(f_classif, k=k_best)
+        X_tr_sel = selector.fit_transform(X_tr, y_tr_fold)
+        X_te_sel = selector.transform(X_te)
 
         seed = 42 + fold
         oof_probs_mlp_high[test_idx] = _train_predict_mlp(
@@ -708,13 +708,13 @@ def evaluate_heterogeneous_ensemble(
             X_tr, y_tr_fold, X_te, n_classes, seed=seed + 300, drop1=0.45, drop2=0.35, arch="res_ln"
         )
         oof_probs_gbdt[test_idx] = _train_predict_gbdt(
-            X_tr, y_tr_fold, X_te, n_classes, seed=seed
+            X_tr_sel, y_tr_fold, X_te_sel, n_classes, seed=seed
         )
         oof_probs_lr_strongest[test_idx] = _train_predict_logreg(
-            X_tr, y_tr_fold, X_te, seed=seed, C=0.01
+            X_tr_sel, y_tr_fold, X_te_sel, seed=seed, C=0.01
         )
         oof_probs_lr_strong[test_idx] = _train_predict_logreg(
-            X_tr, y_tr_fold, X_te, seed=seed, C=0.03
+            X_tr_sel, y_tr_fold, X_te_sel, seed=seed, C=0.03
         )
 
     def _geom_blend(weights_and_probs: list[tuple[float, np.ndarray]]) -> np.ndarray:
