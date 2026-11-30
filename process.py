@@ -687,8 +687,8 @@ def evaluate_heterogeneous_ensemble(
         else:
             y_tr_fold = y_int[train_idx]
 
-        # Réduction rapide (top 500 features) uniquement pour GBDT et LogReg
-        k_best = min(1000, X_tr.shape[1])
+        # Réduction rapide (top 800 features) uniquement pour GBDT et LogReg
+        k_best = min(800, X_tr.shape[1])
 
         selector = SelectKBest(f_classif, k=k_best)
         X_tr_sel = selector.fit_transform(X_tr, y_tr_fold)
