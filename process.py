@@ -73,9 +73,9 @@ def compute_eeg_affective_features(
         if l in ch_to_idx and r in ch_to_idx
     ]
 
-    de_first_list, de_second_list, asym_list = [], [], []
+    de_first_list, de_second_list, asym_list, corr_list = [], [], [], []
 
-    for low, high in FREQ_BANDS.values():
+    for band_name, (low, high) in FREQ_BANDS.items():
         sos = butter(4, [low, high], btype="bandpass", fs=sfreq, output="sos")
         filtered = sosfiltfilt(sos, eeg_trial, axis=1)
 
@@ -96,9 +96,19 @@ def compute_eeg_affective_features(
             asym = np.array([de_mean[l] - de_mean[r] for l, r in valid_pairs])
             asym_list.append(asym)
 
+            if band_name in ("alpha", "beta"):
+                pair_corrs = []
+                for l, r in valid_pairs:
+                    sl, sr = filtered[l], filtered[r]
+                    denom = (np.linalg.norm(sl) * np.linalg.norm(sr)) + 1e-12
+                    pair_corrs.append(float(np.dot(sl, sr) / denom))
+                corr_list.append(np.array(pair_corrs))
+
     feats = [np.concatenate(de_first_list), np.concatenate(de_second_list)]
     if asym_list:
         feats.append(np.concatenate(asym_list))
+    if corr_list:
+        feats.append(np.concatenate(corr_list))
 
     # Indexation dans FREQ_BANDS : 0=delta, 1=theta, 2=alpha, 3=beta, 4=gamma
     theta_de, alpha_de, beta_de = de_first_list[1], de_first_list[2], de_first_list[3]
@@ -492,6 +502,33 @@ class EmotionMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
 
+class ResLayerNormMLP(nn.Module):
+    """MLP résiduel avec LayerNorm (normalisation par essai) et GELU."""
+
+    def __init__(self, in_dim: int, n_classes: int, drop1: float = 0.45, drop2: float = 0.35):
+        super().__init__()
+        self.input_proj = nn.Sequential(
+            nn.Linear(in_dim, 256),
+            nn.LayerNorm(256),
+            nn.GELU(),
+            nn.Dropout(drop1),
+        )
+        self.res_block = nn.Sequential(
+            nn.Linear(256, 256),
+            nn.LayerNorm(256),
+            nn.GELU(),
+            nn.Dropout(drop2),
+            nn.Linear(256, 256),
+            nn.LayerNorm(256),
+        )
+        self.act = nn.GELU()
+        self.head = nn.Linear(256, n_classes)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.input_proj(x)
+        h = self.act(h + self.res_block(h))
+        return self.head(h)
+
 def _train_predict_mlp(
     X_tr: np.ndarray,
     y_tr: np.ndarray,
@@ -501,12 +538,17 @@ def _train_predict_mlp(
     drop1: float = 0.45,
     drop2: float = 0.35,
     n_epochs: int = 28,
+    arch: str = "bn",
 ) -> np.ndarray:
     """Entraîne un EmotionMLP sur GPU et retourne les probabilités prédites sur X_te."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(seed)
 
-    model = EmotionMLP(X_tr.shape[1], n_classes, drop1=drop1, drop2=drop2).to(device)
+    if arch == "res_ln":
+        model = ResLayerNormMLP(X_tr.shape[1], n_classes, drop1=drop1, drop2=drop2).to(device)
+    else:
+        model = EmotionMLP(X_tr.shape[1], n_classes, drop1=drop1, drop2=drop2).to(device)
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=n_epochs)
     criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
@@ -621,9 +663,10 @@ def evaluate_heterogeneous_ensemble(
     oof_probs_mlp_high = np.zeros((len(y), n_classes), dtype=np.float64)
     oof_probs_mlp_med = np.zeros((len(y), n_classes), dtype=np.float64)
     oof_probs_mlp_low = np.zeros((len(y), n_classes), dtype=np.float64)
+    oof_probs_res_ln = np.zeros((len(y), n_classes), dtype=np.float64)
     oof_probs_gbdt = np.zeros((len(y), n_classes), dtype=np.float64)
+    oof_probs_lr_strongest = np.zeros((len(y), n_classes), dtype=np.float64)
     oof_probs_lr_strong = np.zeros((len(y), n_classes), dtype=np.float64)
-    oof_probs_lr_med = np.zeros((len(y), n_classes), dtype=np.float64)
 
     for fold, (train_idx, test_idx) in enumerate(gkf.split(X, y, groups)):
         scaler = StandardScaler()
@@ -653,26 +696,97 @@ def evaluate_heterogeneous_ensemble(
         oof_probs_mlp_low[test_idx] = _train_predict_mlp(
             X_tr, y_tr_fold, X_te, n_classes, seed=seed + 100, drop1=0.25, drop2=0.15
         )
+        oof_probs_res_ln[test_idx] = _train_predict_mlp(
+            X_tr, y_tr_fold, X_te, n_classes, seed=seed + 300, drop1=0.45, drop2=0.35, arch="res_ln"
+        )
         oof_probs_gbdt[test_idx] = _train_predict_gbdt(
             X_tr_sel, y_tr_fold, X_te_sel, n_classes, seed=seed
+        )
+        oof_probs_lr_strongest[test_idx] = _train_predict_logreg(
+            X_tr_sel, y_tr_fold, X_te_sel, seed=seed, C=0.01
         )
         oof_probs_lr_strong[test_idx] = _train_predict_logreg(
             X_tr_sel, y_tr_fold, X_te_sel, seed=seed, C=0.03
         )
-        oof_probs_lr_med[test_idx] = _train_predict_logreg(
-            X_tr_sel, y_tr_fold, X_te_sel, seed=seed, C=0.10
-        )
+
+    def _geom_blend(weights_and_probs: list[tuple[float, np.ndarray]]) -> np.ndarray:
+        log_sum = sum(w * np.log(np.clip(p, 1e-7, 1.0)) for w, p in weights_and_probs)
+        return np.exp(log_sum)
 
     gbdt_tag = "LightGBM" if HAS_LGBM else "HistGBDT"
     candidates = [
         ("1_MLP_High_0.55_0.45", oof_probs_mlp_high),
         ("2_MLP_Med_0.45_0.35", oof_probs_mlp_med),
         ("3_MLP_Low_0.25_0.15", oof_probs_mlp_low),
-        (f"4_{gbdt_tag}_Only", oof_probs_gbdt),
-        ("5_LogReg_L2_C0.03", oof_probs_lr_strong),
-        ("6_LogReg_L2_C0.10", oof_probs_lr_med),
+        ("4_ResLayerNormMLP_0.45_0.35", oof_probs_res_ln),
+        (f"5_{gbdt_tag}_Only", oof_probs_gbdt),
+        ("6_LogReg_L2_C0.03", oof_probs_lr_strong),
+        ("6.1_LogReg_L2_C0.01_Strongest", oof_probs_lr_strongest),
         (
-            f"7_Ens_TriMLP(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
+            f"7_Arith_TriArch(MLP_Med+ResLN+High=0.60)+{gbdt_tag}(0.25)+LR(0.15)",
+            0.25 * oof_probs_mlp_med
+            + 0.20 * oof_probs_res_ln
+            + 0.15 * oof_probs_mlp_high
+            + 0.25 * oof_probs_gbdt
+            + 0.15 * oof_probs_lr_strong,
+        ),
+        (
+            f"8_Arith_CrossSubj_Opt(MLP+ResLN=0.45)+{gbdt_tag}(0.25)+LR_C0.03(0.30)",
+            0.25 * oof_probs_mlp_med
+            + 0.20 * oof_probs_res_ln
+            + 0.25 * oof_probs_gbdt
+            + 0.30 * oof_probs_lr_strong,
+        ),
+
+        # --- Ensembles Géométriques ---
+        (
+            f"9_Geom_MLP_Med(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
+            _geom_blend([
+                (0.55, oof_probs_mlp_med),
+                (0.30, oof_probs_gbdt),
+                (0.15, oof_probs_lr_strong),
+            ]),
+        ),
+        (
+            f"10_Geom_HighMedMLP(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
+            _geom_blend([
+                (0.35, oof_probs_mlp_med),
+                (0.20, oof_probs_mlp_high),
+                (0.30, oof_probs_gbdt),
+                (0.15, oof_probs_lr_strong),
+            ]),
+        ),
+        (
+            f"11_Geom_TriArch(MLP_Med+ResLN+High=0.60)+{gbdt_tag}(0.25)+LR(0.15)",
+            _geom_blend([
+                (0.25, oof_probs_mlp_med),
+                (0.20, oof_probs_res_ln),
+                (0.15, oof_probs_mlp_high),
+                (0.25, oof_probs_gbdt),
+                (0.15, oof_probs_lr_strong),
+            ]),
+        ),
+        (
+            f"12_Geom_CrossSubj_Opt(MLP+ResLN=0.45)+{gbdt_tag}(0.25)+LR_C0.03(0.30)",
+            _geom_blend([
+                (0.25, oof_probs_mlp_med),
+                (0.20, oof_probs_res_ln),
+                (0.25, oof_probs_gbdt),
+                (0.30, oof_probs_lr_strong),
+            ]),
+        ),
+        (
+            f"13_Geom_Balanced_4Models(Med0.35+ResLN0.20+Low0.10)+{gbdt_tag}(0.20)+LR(0.15)",
+            _geom_blend([
+                (0.35, oof_probs_mlp_med),
+                (0.20, oof_probs_res_ln),
+                (0.10, oof_probs_mlp_low),
+                (0.20, oof_probs_gbdt),
+                (0.15, oof_probs_lr_strong),
+            ]),
+        ),
+        (
+            f"14_Ens_TriMLP(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
             0.20 * oof_probs_mlp_high
             + 0.20 * oof_probs_mlp_med
             + 0.15 * oof_probs_mlp_low
@@ -680,7 +794,7 @@ def evaluate_heterogeneous_ensemble(
             + 0.15 * oof_probs_lr_strong,
         ),
         (
-            f"8_Ens_TriMLP(0.65)+{gbdt_tag}(0.20)+LR(0.15)",
+            f"15_Ens_TriMLP(0.65)+{gbdt_tag}(0.20)+LR(0.15)",
             0.25 * oof_probs_mlp_high
             + 0.25 * oof_probs_mlp_med
             + 0.15 * oof_probs_mlp_low
@@ -688,22 +802,14 @@ def evaluate_heterogeneous_ensemble(
             + 0.15 * oof_probs_lr_strong,
         ),
         (
-            f"9_Ens_HighMedMLP(0.60)+{gbdt_tag}(0.25)+LR(0.15)",
+            f"16_Ens_HighMedMLP(0.60)+{gbdt_tag}(0.25)+LR(0.15)",
             0.30 * oof_probs_mlp_high
             + 0.30 * oof_probs_mlp_med
             + 0.25 * oof_probs_gbdt
             + 0.15 * oof_probs_lr_strong,
         ),
         (
-            f"10_Ens_CrossSubj_Opt_MLP(0.40)+{gbdt_tag}(0.30)+DualLR(0.30)",
-            0.25 * oof_probs_mlp_high
-            + 0.15 * oof_probs_mlp_med
-            + 0.30 * oof_probs_gbdt
-            + 0.15 * oof_probs_lr_strong
-            + 0.15 * oof_probs_lr_med,
-        ),
-        (
-            f"11_GeomMean_TriMLP(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
+            f"17_GeomMean_TriMLP(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
             np.exp(
                 0.20 * np.log(np.clip(oof_probs_mlp_high, 1e-7, 1.0))
                 + 0.20 * np.log(np.clip(oof_probs_mlp_med, 1e-7, 1.0))
@@ -711,18 +817,6 @@ def evaluate_heterogeneous_ensemble(
                 + 0.30 * np.log(np.clip(oof_probs_gbdt, 1e-7, 1.0))
                 + 0.15 * np.log(np.clip(oof_probs_lr_strong, 1e-7, 1.0))
             ),
-        ),
-        (
-            f"12_Ens_MLP_Med(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
-            0.55 * oof_probs_mlp_med + 0.30 * oof_probs_gbdt + 0.15 * oof_probs_lr_strong,
-        ),
-        (
-            f"13_Ens_DualMLP(0.50)+{gbdt_tag}(0.35)+LR(0.15)",
-            0.30 * oof_probs_mlp_med + 0.20 * oof_probs_mlp_low + 0.35 * oof_probs_gbdt + 0.15 * oof_probs_lr_strong,
-        ),
-        (
-            f"14_Ens_Balanced_MLP_Low(0.50)+{gbdt_tag}(0.35)+LR(0.15)",
-            0.50 * oof_probs_mlp_low + 0.35 * oof_probs_gbdt + 0.15 * oof_probs_lr_strong,
         ),
     ]
 
