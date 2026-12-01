@@ -863,6 +863,9 @@ def evaluate_heterogeneous_ensemble(
             axis=0,
         )
 
+        gbdt_sharp = np.power(np.clip(oof_probs_gbdt, 1e-12, 1.0), 1.4)
+        gbdt_sharp /= gbdt_sharp.sum(axis=1, keepdims=True)
+
         # LogReg L2 reçoit uniquement le top 700 (meilleur quand les colonnes bruitées sont filtrées)
         k_lr = min(700, X_tr.shape[1])
         selector_lr = SelectKBest(f_classif, k=k_lr)
@@ -883,21 +886,21 @@ def evaluate_heterogeneous_ensemble(
         ("2_MLP_Med_0.45_0.35", oof_probs_mlp_med),
         ("3_MLP_Low_0.25_0.15", oof_probs_mlp_low),
         ("4_ResLayerNormMLP_0.45_0.35", oof_probs_res_ln),
-        (f"5_{gbdt_tag}_Only", oof_probs_gbdt),
+        (f"5_{gbdt_tag}_Only", gbdt_sharp),
         ("6_LogReg_L2_C0.01_Strongest", oof_probs_lr_strongest),
         (
             f"7_Arith_TriArch(MLP_Med+ResLN+High=0.60)+{gbdt_tag}(0.25)+LR(0.15)",
             0.25 * oof_probs_mlp_med
             + 0.20 * oof_probs_res_ln
             + 0.15 * oof_probs_mlp_high
-            + 0.25 * oof_probs_gbdt
+            + 0.25 * gbdt_sharp
             + 0.15 * oof_probs_lr_strongest,
         ),
         (
             f"8_Arith_CrossSubj_Opt(MLP+ResLN=0.45)+{gbdt_tag}(0.25)+LR_C0.03(0.30)",
             0.25 * oof_probs_mlp_med
             + 0.20 * oof_probs_res_ln
-            + 0.25 * oof_probs_gbdt
+            + 0.25 * gbdt_sharp
             + 0.30 * oof_probs_lr_strongest,
         ),
 
@@ -906,7 +909,7 @@ def evaluate_heterogeneous_ensemble(
             f"9_Geom_MLP_Med(0.55)+{gbdt_tag}(0.30)+LR(0.15)",
             _geom_blend([
                 (0.55, oof_probs_mlp_med),
-                (0.30, oof_probs_gbdt),
+                (0.30, gbdt_sharp),
                 (0.15, oof_probs_lr_strongest),
             ]),
         ),
@@ -915,7 +918,7 @@ def evaluate_heterogeneous_ensemble(
             _geom_blend([
                 (0.35, oof_probs_mlp_med),
                 (0.20, oof_probs_mlp_high),
-                (0.30, oof_probs_gbdt),
+                (0.30, gbdt_sharp),
                 (0.15, oof_probs_lr_strongest),
             ]),
         ),
@@ -925,7 +928,7 @@ def evaluate_heterogeneous_ensemble(
                 (0.25, oof_probs_mlp_med),
                 (0.20, oof_probs_res_ln),
                 (0.15, oof_probs_mlp_high),
-                (0.25, oof_probs_gbdt),
+                (0.25, gbdt_sharp),
                 (0.15, oof_probs_lr_strongest),
             ]),
         ),
@@ -934,7 +937,7 @@ def evaluate_heterogeneous_ensemble(
             _geom_blend([
                 (0.25, oof_probs_mlp_med),
                 (0.20, oof_probs_res_ln),
-                (0.25, oof_probs_gbdt),
+                (0.25, gbdt_sharp),
                 (0.30, oof_probs_lr_strongest),
             ]),
         ),
@@ -944,7 +947,7 @@ def evaluate_heterogeneous_ensemble(
                 (0.35, oof_probs_mlp_med),
                 (0.20, oof_probs_res_ln),
                 (0.10, oof_probs_mlp_low),
-                (0.20, oof_probs_gbdt),
+                (0.20, gbdt_sharp),
                 (0.15, oof_probs_lr_strongest),
             ]),
         ),
@@ -953,7 +956,7 @@ def evaluate_heterogeneous_ensemble(
             0.20 * oof_probs_mlp_high
             + 0.20 * oof_probs_mlp_med
             + 0.15 * oof_probs_mlp_low
-            + 0.30 * oof_probs_gbdt
+            + 0.30 * gbdt_sharp
             + 0.15 * oof_probs_lr_strongest,
         ),
         (
@@ -961,14 +964,14 @@ def evaluate_heterogeneous_ensemble(
             0.25 * oof_probs_mlp_high
             + 0.25 * oof_probs_mlp_med
             + 0.15 * oof_probs_mlp_low
-            + 0.20 * oof_probs_gbdt
+            + 0.20 * gbdt_sharp
             + 0.15 * oof_probs_lr_strongest,
         ),
         (
             f"16_Ens_HighMedMLP(0.60)+{gbdt_tag}(0.25)+LR(0.15)",
             0.30 * oof_probs_mlp_high
             + 0.30 * oof_probs_mlp_med
-            + 0.25 * oof_probs_gbdt
+            + 0.25 * gbdt_sharp
             + 0.15 * oof_probs_lr_strongest,
         ),
         (
@@ -977,7 +980,7 @@ def evaluate_heterogeneous_ensemble(
                 0.20 * np.log(np.clip(oof_probs_mlp_high, 1e-7, 1.0))
                 + 0.20 * np.log(np.clip(oof_probs_mlp_med, 1e-7, 1.0))
                 + 0.15 * np.log(np.clip(oof_probs_mlp_low, 1e-7, 1.0))
-                + 0.30 * np.log(np.clip(oof_probs_gbdt, 1e-7, 1.0))
+                + 0.30 * np.log(np.clip(gbdt_sharp, 1e-7, 1.0))
                 + 0.15 * np.log(np.clip(oof_probs_lr_strongest, 1e-7, 1.0))
             ),
         ),
@@ -987,7 +990,7 @@ def evaluate_heterogeneous_ensemble(
                 (0.18, oof_probs_mlp_med),
                 (0.30, oof_probs_res_ln),
                 (0.14, oof_probs_mlp_high),
-                (0.26, oof_probs_gbdt),
+                (0.26, gbdt_sharp),
                 (0.12, oof_probs_lr_strongest),
             ]),
         ),
@@ -996,7 +999,7 @@ def evaluate_heterogeneous_ensemble(
             _geom_blend([
                 (0.32, oof_probs_res_ln),
                 (0.25, oof_probs_mlp_med),
-                (0.28, oof_probs_gbdt),
+                (0.28, gbdt_sharp),
                 (0.15, oof_probs_lr_strongest),
             ]),
         ),
@@ -1006,7 +1009,7 @@ def evaluate_heterogeneous_ensemble(
                 (0.22, oof_probs_mlp_high),
                 (0.20, oof_probs_mlp_med),
                 (0.18, oof_probs_res_ln),
-                (0.28, oof_probs_gbdt),
+                (0.28, gbdt_sharp),
                 (0.12, oof_probs_lr_strongest),
             ]),
         ),
