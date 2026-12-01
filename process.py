@@ -135,6 +135,24 @@ def compute_eeg_affective_features(
     feats.append(np.log(hjorth_mobility + 1e-12))
     feats.append(np.log(hjorth_complexity + 1e-12))
 
+    # Agrégats régionaux macroscopiques (Frontal G/D & Gradient Antéro-Postérieur)
+    ch_upper = [c.upper() for c in eeg_chans]
+    f_left_idx = [i for i, c in enumerate(ch_upper) if c in ("FP1", "AF3", "F3", "F5", "F7", "FC3", "FC5")]
+    f_right_idx = [i for i, c in enumerate(ch_upper) if c in ("FP2", "AF4", "F4", "F6", "F8", "FC4", "FC6")]
+    post_idx = [i for i, c in enumerate(ch_upper) if c in ("P3", "P4", "PZ", "PO3", "PO4", "O1", "O2", "OZ")]
+
+    regional_feats = []
+    if f_left_idx and f_right_idx and post_idx:
+        for b_idx in range(5):  # delta, theta, alpha, beta, gamma
+            band_de = de_first_list[b_idx]
+            fl = float(np.mean(band_de[f_left_idx]))
+            fr = float(np.mean(band_de[f_right_idx]))
+            post = float(np.mean(band_de[post_idx]))
+            f_asym = fl - fr                     # Asymétrie préfrontale robuste
+            ap_grad = 0.5 * (fl + fr) - post     # Gradient antéro-postérieur
+            regional_feats.extend([f_asym, ap_grad])
+        feats.append(np.array(regional_feats))   # +10 features très propres
+
     return np.nan_to_num(np.concatenate(feats), nan=0.0, posinf=0.0, neginf=0.0)
 
 
@@ -370,13 +388,10 @@ def compute_domain_peripheral_features(
 def _compute_multimodal_coupling(
     eeg_feat: np.ndarray, periph_feat: np.ndarray, periph_chans: list[str]
 ) -> np.ndarray:
-    """4 interactions explicites entre activation corticale (EEG) et réponse autonome."""
+    """5 interactions explicites entre activation corticale (EEG) et réponse autonome."""
     if eeg_feat.size < 310 or periph_feat.size == 0:
-        return np.zeros(4)
+        return np.zeros(5)
 
-    # 1. Indices globaux EEG extraits des 310 premières colonnes (de_mean : 5 bandes x N_chans)
-    n_ch = eeg_feat.size // 19  # 5 de_mean + 5 de_slope + ~4 asym/corr + 2 ratios + 5 rel + 2 hjorth
-    # Plus robuste : utiliser directement la moyenne des bandes alpha (bloc 2) et beta (bloc 3)
     # Sur 62 canaux : delta=[0:62], theta=[62:124], alpha=[124:186], beta=[186:248]
     n_c = 62 if eeg_feat.size >= 310 else eeg_feat.size // 5
     alpha_mean = float(np.mean(eeg_feat[2 * n_c : 3 * n_c]))
@@ -400,6 +415,7 @@ def _compute_multimodal_coupling(
         elif "gsr" in name or "eda" in name:
             # [tonic_med, tonic_delta, phasic_std, phasic_max, peaks, gsr_rise_rate, gsr_peak_rise] -> taille 7
             if offset + 7 <= periph_feat.size:
+                gsr_tonic_delta = float(periph_feat[offset + 1])
                 gsr_rise = float(periph_feat[offset + 5])
             offset += 7
         elif "resp" in name:
@@ -408,6 +424,7 @@ def _compute_multimodal_coupling(
         else:
             # [med, iqr, delta, peak_gain, dilation_vel, constriction_vel, blink_rate] -> taille 7
             if "pupil" in name and offset + 7 <= periph_feat.size:
+                pupil_delta = float(periph_feat[offset + 2])
                 pupil_vel = float(periph_feat[offset + 4])
             offset += 7
 
@@ -416,9 +433,10 @@ def _compute_multimodal_coupling(
     c2_arousal_bpm = cortical_arousal * (ecg_bpm / 100.0) # Co-activation cortex-cœur
     c3_approach_vagal = asym_alpha * ecg_rmssd            # Valence approche (asymétrie) x frein vagal
     c4_orienting_pupil = (beta_mean - alpha_mean) * pupil_vel  # Réponse d'orientation noradrénergique
+    c5_delayed_autonomic = cortical_arousal * (gsr_tonic_delta + pupil_delta) # Activation corticale retardée par la réponse autonome lente
 
     return np.nan_to_num(
-        np.array([c1_arousal_gsr, c2_arousal_bpm, c3_approach_vagal, c4_orienting_pupil]),
+        np.array([c1_arousal_gsr, c2_arousal_bpm, c3_approach_vagal, c4_orienting_pupil, c5_delayed_autonomic]),
         nan=0.0, posinf=0.0, neginf=0.0
     )
 
