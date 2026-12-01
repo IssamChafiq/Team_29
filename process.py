@@ -704,8 +704,8 @@ def evaluate_heterogeneous_ensemble(
             X_tr, y_tr_fold, X_te, n_classes, seed=seed
         )
 
-        # 2. LogReg L2 reçoit uniquement le top 600 (meilleur quand les colonnes bruitées sont filtrées)
-        k_lr = min(600, X_tr.shape[1])
+        # 2. LogReg L2 reçoit uniquement le top 700 (meilleur quand les colonnes bruitées sont filtrées)
+        k_lr = min(700, X_tr.shape[1])
         selector_lr = SelectKBest(f_classif, k=k_lr)
         X_tr_lr = selector_lr.fit_transform(X_tr, y_tr_fold)
         X_te_lr = selector_lr.transform(X_te)
