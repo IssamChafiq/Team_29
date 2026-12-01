@@ -705,16 +705,16 @@ def evaluate_heterogeneous_ensemble(
         )
 
         # 2. LogReg L2 reçoit uniquement le top 600 (meilleur quand les colonnes bruitées sont filtrées)
-        k_lr = min(500, X_tr.shape[1])
+        k_lr = min(600, X_tr.shape[1])
         selector_lr = SelectKBest(f_classif, k=k_lr)
         X_tr_lr = selector_lr.fit_transform(X_tr, y_tr_fold)
         X_te_lr = selector_lr.transform(X_te)
 
         oof_probs_lr_strong[test_idx] = _train_predict_logreg(
-            X_tr_lr, y_tr_fold, X_te_lr, seed=seed, c_reg=0.03
+            X_tr_lr, y_tr_fold, X_te_lr, seed=seed, C=0.03
         )
         oof_probs_lr_strongest[test_idx] = _train_predict_logreg(
-            X_tr_lr, y_tr_fold, X_te_lr, seed=seed, c_reg=0.01
+            X_tr_lr, y_tr_fold, X_te_lr, seed=seed, C=0.01
         )
 
     def _geom_blend(weights_and_probs: list[tuple[float, np.ndarray]]) -> np.ndarray:
