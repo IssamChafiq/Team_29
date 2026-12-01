@@ -807,7 +807,6 @@ def evaluate_heterogeneous_ensemble(
     oof_probs_res_ln = np.zeros((len(y), n_classes), dtype=np.float64)
     oof_probs_gbdt = np.zeros((len(y), n_classes), dtype=np.float64)
     oof_probs_lr_strongest = np.zeros((len(y), n_classes), dtype=np.float64)
-    oof_probs_lr_strong = np.zeros((len(y), n_classes), dtype=np.float64)
 
     for fold, (train_idx, test_idx) in enumerate(gkf.split(X, y, groups)):
         scaler = StandardScaler()
@@ -834,19 +833,22 @@ def evaluate_heterogeneous_ensemble(
         oof_probs_res_ln[test_idx] = _train_predict_mlp(
             X_tr, y_tr_fold, X_te, n_classes, seed=seed + 300, drop1=0.45, drop2=0.35, arch="res_ln"
         )
-        oof_probs_gbdt[test_idx] = _train_predict_gbdt(
-            X_tr, y_tr_fold, X_te, n_classes, seed=seed
+        # HistGBDT moyenné sur 3 seeds (réduit la variance des arbres sur 100 % des features)
+        gbdt_seeds = [seed, seed + 982, seed + 1983]
+        oof_probs_gbdt[test_idx] = np.mean(
+            [
+                _train_predict_gbdt(X_tr, y_tr_fold, X_te, n_classes, seed=s)
+                for s in gbdt_seeds
+            ],
+            axis=0,
         )
 
-        # 2. LogReg L2 reçoit uniquement le top 700 (meilleur quand les colonnes bruitées sont filtrées)
+        # LogReg L2 reçoit uniquement le top 700 (meilleur quand les colonnes bruitées sont filtrées)
         k_lr = min(700, X_tr.shape[1])
         selector_lr = SelectKBest(f_classif, k=k_lr)
         X_tr_lr = selector_lr.fit_transform(X_tr, y_tr_fold)
         X_te_lr = selector_lr.transform(X_te)
 
-        oof_probs_lr_strong[test_idx] = _train_predict_logreg(
-            X_tr_lr, y_tr_fold, X_te_lr, seed=seed, C=0.03
-        )
         oof_probs_lr_strongest[test_idx] = _train_predict_logreg(
             X_tr_lr, y_tr_fold, X_te_lr, seed=seed, C=0.01
         )
@@ -862,8 +864,7 @@ def evaluate_heterogeneous_ensemble(
         ("3_MLP_Low_0.25_0.15", oof_probs_mlp_low),
         ("4_ResLayerNormMLP_0.45_0.35", oof_probs_res_ln),
         (f"5_{gbdt_tag}_Only", oof_probs_gbdt),
-        ("6_LogReg_L2_C0.03", oof_probs_lr_strong),
-        ("6.1_LogReg_L2_C0.01_Strongest", oof_probs_lr_strongest),
+        ("6_LogReg_L2_C0.01_Strongest", oof_probs_lr_strongest),
         (
             f"7_Arith_TriArch(MLP_Med+ResLN+High=0.60)+{gbdt_tag}(0.25)+LR(0.15)",
             0.25 * oof_probs_mlp_med
@@ -959,6 +960,35 @@ def evaluate_heterogeneous_ensemble(
                 + 0.30 * np.log(np.clip(oof_probs_gbdt, 1e-7, 1.0))
                 + 0.15 * np.log(np.clip(oof_probs_lr_strongest, 1e-7, 1.0))
             ),
+        ),
+        (
+            f"18_Geom_TriArch(ResLN0.30+Med0.18+High0.14)+{gbdt_tag}(0.26)+LR_C0.01(0.12)",
+            _geom_blend([
+                (0.18, oof_probs_mlp_med),
+                (0.30, oof_probs_res_ln),
+                (0.14, oof_probs_mlp_high),
+                (0.26, oof_probs_gbdt),
+                (0.12, oof_probs_lr_strongest),
+            ]),
+        ),
+        (
+            f"19_Geom_ResLN_Focus(ResLN0.32+Med0.25)+{gbdt_tag}(0.28)+LR_C0.01(0.15)",
+            _geom_blend([
+                (0.32, oof_probs_res_ln),
+                (0.25, oof_probs_mlp_med),
+                (0.28, oof_probs_gbdt),
+                (0.15, oof_probs_lr_strongest),
+            ]),
+        ),
+        (
+            f"20_Geom_CrossSubj_Opt(High0.22+Med0.20+ResLN0.18)+{gbdt_tag}(0.28)+LR_C0.01(0.12)",
+            _geom_blend([
+                (0.22, oof_probs_mlp_high),
+                (0.20, oof_probs_mlp_med),
+                (0.18, oof_probs_res_ln),
+                (0.28, oof_probs_gbdt),
+                (0.12, oof_probs_lr_strongest),
+            ]),
         ),
     ]
 
