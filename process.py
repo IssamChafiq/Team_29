@@ -123,6 +123,18 @@ def compute_eeg_affective_features(
     rel_power_list = [np.log(v / total_power + 1e-12) for v in var_list]
     feats.append(np.concatenate(rel_power_list))
 
+    # --- NOUVEAU : Paramètres de Hjorth (Mobilité et Complexité) par électrode ---
+    dx1 = np.diff(eeg_trial, axis=1)
+    dx2 = np.diff(dx1, axis=1)
+    var_x0 = np.var(eeg_trial, axis=1) + 1e-12
+    var_x1 = np.var(dx1, axis=1) + 1e-12
+    var_x2 = np.var(dx2, axis=1) + 1e-12
+    
+    hjorth_mobility = np.sqrt(var_x1 / var_x0)
+    hjorth_complexity = np.sqrt(var_x2 / var_x1) / (hjorth_mobility + 1e-12)
+    feats.append(np.log(hjorth_mobility + 1e-12))
+    feats.append(np.log(hjorth_complexity + 1e-12))
+
     return np.nan_to_num(np.concatenate(feats), nan=0.0, posinf=0.0, neginf=0.0)
 
 
@@ -185,6 +197,34 @@ def _extract_gsr_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
         gsr_peak_rise,
     ])
 
+def _extract_resp_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
+    """Extrait rythme respiratoire, variabilité et ratio Inspiration/Expiration."""
+    valid = sig[~np.isnan(sig)]
+    if valid.size < int(4 * sfreq):
+        return np.zeros(6)
+
+    sos_resp = butter(2, [0.08, 0.7], btype="bandpass", fs=sfreq, output="sos")
+    resp_filt = sosfiltfilt(sos_resp, valid)
+
+    peaks, _ = find_peaks(resp_filt, distance=int(1.2 * sfreq), prominence=0.2)
+
+    if peaks.size >= 2:
+        rr_intervals = np.diff(peaks) / sfreq
+        resp_bpm = 60.0 / (np.mean(rr_intervals) + 1e-8)
+        resp_rr_std = float(np.std(rr_intervals))
+    else:
+        resp_bpm = 0.0
+        resp_rr_std = 0.0
+
+    resp_amp = float(np.percentile(resp_filt, 90) - np.percentile(resp_filt, 10))
+    # Ratio d'asymétrie entre phase ascendante (inspiration) et descendante (expiration)
+    d_resp = np.diff(resp_filt)
+    insp_vel = float(np.mean(np.maximum(0.0, d_resp)))
+    exp_vel = float(np.mean(np.maximum(0.0, -d_resp)))
+    ie_vel_ratio = float(np.log((insp_vel + 1e-8) / (exp_vel + 1e-8)))
+
+    return np.array([resp_bpm, resp_rr_std, resp_amp, insp_vel, exp_vel, ie_vel_ratio])
+
 
 def _extract_generic_autonomic(sig: np.ndarray) -> np.ndarray:
     """Statistiques robustes aux légers décalages temporels (Pupille, Respiration)."""
@@ -202,10 +242,44 @@ def _extract_generic_autonomic(sig: np.ndarray) -> np.ndarray:
     v2 = sig[half:][~np.isnan(sig[half:])]
     delta = (np.median(v2) - np.median(v1)) if (v1.size > 0 and v2.size > 0) else 0.0
 
-    # Vitesse moyenne de montée (dilatation pupillaire / amplitude inspiratoire)
+    # Vitesse moyenne de montée (dilatation pupillaire)
     rise_vel = float(np.mean(np.maximum(0.0, np.diff(valid)))) if valid.size > 1 else 0.0
 
     return np.array([med, iqr, std, delta, rise_vel])
+
+def _extract_pupil_features(sig: np.ndarray, sfreq: float) -> np.ndarray:
+    """Extrait dynamique pupillaire filtrée (dilatation/constriction) et taux de clignements."""
+    valid = sig[~np.isnan(sig)]
+    if valid.size < int(3 * sfreq):
+        return np.zeros(7)
+
+    # 1. Estimation des clignements sur le signal normalisé (chutes brusques < -2.5 std)
+    z_sig = (valid - np.median(valid)) / (np.std(valid) + 1e-8)
+    is_blink = (z_sig < -2.5).astype(int)
+    blink_onsets = np.sum(np.diff(is_blink) == 1)
+    blink_rate = float(blink_onsets) / (valid.size / sfreq)
+
+    # 2. Remplacement des artefacts de clignement par la médiane + passe-bas 4 Hz
+    clean = np.where(z_sig < -2.5, np.median(valid), valid)
+    nyq = 0.5 * sfreq
+    if nyq > 4.5:
+        sos_lp = butter(2, 4.0, btype="lowpass", fs=sfreq, output="sos")
+        pupil_filt = sosfiltfilt(sos_lp, clean)
+    else:
+        pupil_filt = clean
+
+    med = float(np.median(pupil_filt))
+    iqr = float(np.percentile(pupil_filt, 75) - np.percentile(pupil_filt, 25))
+
+    half = pupil_filt.size // 2
+    delta = float(np.median(pupil_filt[half:]) - np.median(pupil_filt[:half]))
+    peak_gain = float(np.percentile(pupil_filt, 95) - np.percentile(pupil_filt, 10))
+
+    d_pupil = np.diff(pupil_filt) * sfreq
+    dilation_vel = float(np.mean(np.maximum(0.0, d_pupil)))
+    constriction_vel = float(np.mean(np.maximum(0.0, -d_pupil)))
+
+    return np.array([med, iqr, delta, peak_gain, dilation_vel, constriction_vel, blink_rate])
 
 def _extract_gaze_entropy(gx: np.ndarray, gy: np.ndarray, sfreq: float, grid_size: int = 5) -> np.ndarray:
     """
@@ -283,12 +357,70 @@ def compute_domain_peripheral_features(
             feats.append(_extract_ecg_features(sig, sfreq))
         elif "gsr" in name or "eda" in name:
             feats.append(_extract_gsr_features(sig, sfreq))
+        elif "resp" in name:
+            feats.append(_extract_resp_features(sig, sfreq))
+        elif "pupil" in name:
+            feats.append(_extract_pupil_features(sig, sfreq))
         else:
-            # Pupille et Respiration
+            # Pupille
             feats.append(_extract_generic_autonomic(sig))
 
     return np.nan_to_num(np.concatenate(feats), nan=0.0, posinf=0.0, neginf=0.0)
 
+def _compute_multimodal_coupling(
+    eeg_feat: np.ndarray, periph_feat: np.ndarray, periph_chans: list[str]
+) -> np.ndarray:
+    """4 interactions explicites entre activation corticale (EEG) et réponse autonome."""
+    if eeg_feat.size < 310 or periph_feat.size == 0:
+        return np.zeros(4)
+
+    # 1. Indices globaux EEG extraits des 310 premières colonnes (de_mean : 5 bandes x N_chans)
+    n_ch = eeg_feat.size // 19  # 5 de_mean + 5 de_slope + ~4 asym/corr + 2 ratios + 5 rel + 2 hjorth
+    # Plus robuste : utiliser directement la moyenne des bandes alpha (bloc 2) et beta (bloc 3)
+    # Sur 62 canaux : delta=[0:62], theta=[62:124], alpha=[124:186], beta=[186:248]
+    n_c = 62 if eeg_feat.size >= 310 else eeg_feat.size // 5
+    alpha_mean = float(np.mean(eeg_feat[2 * n_c : 3 * n_c]))
+    beta_mean = float(np.mean(eeg_feat[3 * n_c : 4 * n_c]))
+    cortical_arousal = beta_mean - alpha_mean  # Ratio global Beta/Alpha
+
+    # Asymétrie globale (si présente après de_mean et de_slope = 10 * n_c)
+    asym_alpha = float(np.mean(eeg_feat[10 * n_c : 10 * n_c + 26])) if eeg_feat.size > 10 * n_c + 26 else 0.0
+
+    # 2. Repérage dynamique des marqueurs autonomes dans periph_feat
+    ecg_bpm, ecg_rmssd, gsr_rise, pupil_vel = 0.0, 0.0, 0.0, 0.0
+    offset = 0
+    for ch in periph_chans:
+        name = ch.lower()
+        if "ecg" in name:
+            # [bpm, sdnn, rmssd, bpm_delta, pnn50] -> taille 5
+            if offset + 5 <= periph_feat.size:
+                ecg_bpm = float(periph_feat[offset])
+                ecg_rmssd = float(periph_feat[offset + 2])
+            offset += 5
+        elif "gsr" in name or "eda" in name:
+            # [tonic_med, tonic_delta, phasic_std, phasic_max, peaks, gsr_rise_rate, gsr_peak_rise] -> taille 7
+            if offset + 7 <= periph_feat.size:
+                gsr_rise = float(periph_feat[offset + 5])
+            offset += 7
+        elif "resp" in name:
+            # [resp_bpm, resp_rr_std, resp_amp, insp_vel, exp_vel, ie_vel_ratio] -> taille 6
+            offset += 6
+        else:
+            # [med, iqr, delta, peak_gain, dilation_vel, constriction_vel, blink_rate] -> taille 7
+            if "pupil" in name and offset + 7 <= periph_feat.size:
+                pupil_vel = float(periph_feat[offset + 4])
+            offset += 7
+
+    # 3. Les 4 couplages Cerveau <-> Autonome
+    c1_arousal_gsr = cortical_arousal * gsr_rise          # Éveil cortical chaud (sympathique)
+    c2_arousal_bpm = cortical_arousal * (ecg_bpm / 100.0) # Co-activation cortex-cœur
+    c3_approach_vagal = asym_alpha * ecg_rmssd            # Valence approche (asymétrie) x frein vagal
+    c4_orienting_pupil = (beta_mean - alpha_mean) * pupil_vel  # Réponse d'orientation noradrénergique
+
+    return np.nan_to_num(
+        np.array([c1_arousal_gsr, c2_arousal_bpm, c3_approach_vagal, c4_orienting_pupil]),
+        nan=0.0, posinf=0.0, neginf=0.0
+    )
 
 def extract_session_features(
     data_dir: Path, participant_id: str, day: int, session_labels: pd.DataFrame
@@ -412,6 +544,8 @@ def extract_session_features(
         periph_feat = compute_domain_peripheral_features(
             periph_matrix[:, start_idx:end_idx], periph_chans, sfreq
         )
+        coupling_feat = _compute_multimodal_coupling(eeg_feat, periph_feat, periph_chans)
+        periph_feat = np.concatenate([periph_feat, coupling_feat])
 
         #gaze_feat = (
         #    _extract_gaze_entropy(gx_sig[start_idx:end_idx], gy_sig[start_idx:end_idx], sfreq)
