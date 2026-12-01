@@ -402,7 +402,9 @@ def _compute_multimodal_coupling(
     asym_alpha = float(np.mean(eeg_feat[10 * n_c : 10 * n_c + 26])) if eeg_feat.size > 10 * n_c + 26 else 0.0
 
     # 2. Repérage dynamique des marqueurs autonomes dans periph_feat
-    ecg_bpm, ecg_rmssd, gsr_rise, pupil_vel = 0.0, 0.0, 0.0, 0.0
+    ecg_bpm, ecg_rmssd = 0.0, 0.0
+    gsr_rise, gsr_tonic_delta = 0.0, 0.0
+    pupil_vel, pupil_delta = 0.0, 0.0
     offset = 0
     for ch in periph_chans:
         name = ch.lower()
