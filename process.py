@@ -123,7 +123,7 @@ def compute_eeg_affective_features(
     rel_power_list = [np.log(v / total_power + 1e-12) for v in var_list]
     feats.append(np.concatenate(rel_power_list))
 
-    # --- NOUVEAU : Paramètres de Hjorth (Mobilité et Complexité) par électrode ---
+    # Paramètres de Hjorth (Mobilité et Complexité) par électrode
     dx1 = np.diff(eeg_trial, axis=1)
     dx2 = np.diff(dx1, axis=1)
     var_x0 = np.var(eeg_trial, axis=1) + 1e-12
@@ -494,15 +494,6 @@ def extract_session_features(
     )
     periph_chans = sorted(channels.loc[is_periph_type & is_not_status & is_autonomic, "bdf_label"].tolist())
 
-    # 2. Canaux de coordonnées du regard (Gaze X et Gaze Y) pour l'étude d'ablation (removed for now)
-    #is_gaze_xy = (
-    #    is_periph_type
-    #    & is_not_status
-    #    & lbl_lower.str.contains("gaze|eye_x|eye_y|pos_x|pos_y", na=False)
-    #    & (~lbl_lower.str.contains("pupil", na=False))
-    #)
-    #gaze_chans = sorted(channels.loc[is_gaze_xy, "bdf_label"].tolist())
-
     # Chargement et normalisation des matrices
     if periph_chans:
         periph_matrix = np.vstack([signals[ch].to_numpy(dtype=np.float64) for ch in periph_chans])
@@ -511,21 +502,6 @@ def extract_session_features(
         )
     else:
         periph_matrix = np.empty((0, eeg_matrix.shape[1]))
-
-    #if len(gaze_chans) >= 2:
-    #    # On prend la première paire (X, Y) disponible (ou moyenne binoculaire si 4 canaux)
-    #    x_chans = [c for c in gaze_chans if "x" in c.lower()]
-    #    y_chans = [c for c in gaze_chans if "y" in c.lower()]
-    #    if x_chans and y_chans:
-    #        gx_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in x_chans]), axis=0)
-    #        gy_sig = np.nanmean(np.vstack([signals[c].to_numpy(dtype=np.float64) for c in y_chans]), axis=0)
-    #        # Normalisation par session pour ramener à la résolution d'écran
-    #        gx_sig = (gx_sig - np.nanmean(gx_sig)) / (np.nanstd(gx_sig) + 1e-8)
-    #        gy_sig = (gy_sig - np.nanmean(gy_sig)) / (np.nanstd(gy_sig) + 1e-8)
-    #    else:
-    #        gx_sig, gy_sig = None, None
-    #else:
-    #    gx_sig, gy_sig = None, None
 
     n_total_samples = eeg_matrix.shape[1]
     extracted_trials = []
@@ -567,12 +543,6 @@ def extract_session_features(
         coupling_feat = _compute_multimodal_coupling(eeg_feat, periph_feat, periph_chans)
         periph_feat = np.concatenate([periph_feat, coupling_feat])
 
-        #gaze_feat = (
-        #    _extract_gaze_entropy(gx_sig[start_idx:end_idx], gy_sig[start_idx:end_idx], sfreq)
-        #    if gx_sig is not None
-        #    else np.zeros(4)
-        #)
-
         extracted_trials.append({
             "participant_id": participant_id,
             "day": day,
@@ -588,60 +558,6 @@ def extract_session_features(
         })
 
     return extracted_trials
-
-class GradientReversalFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, alpha: float) -> torch.Tensor:
-        ctx.alpha = alpha
-        return x.view_as(x)
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        return -ctx.alpha * grad_output, None
-
-
-class GradientReversalLayer(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.alpha = 0.0
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return GradientReversalFunction.apply(x, self.alpha)
-
-# DANN code (not used anymore but kept here in case i want to use it again)
-class DomainAdversarialEmotionMLP(nn.Module):
-    """
-    Encodeur partagé + tête d'émotion + discriminateur adversarial de vidéo (DANN).
-    Punit l'encodeur s'il encode l'identité de la vidéo plutôt que l'état physiologique.
-    """
-
-    def __init__(self, in_dim: int, n_classes: int, n_videos: int, drop1: float = 0.45, drop2: float = 0.35):
-        super().__init__()
-        self.encoder = nn.Sequential(
-            nn.Linear(in_dim, 256),
-            nn.BatchNorm1d(256),
-            nn.SiLU(),
-            nn.Dropout(drop1), #0.45
-            nn.Linear(256, 128),
-            nn.BatchNorm1d(128),
-            nn.SiLU(),
-            nn.Dropout(drop2), #0.35
-        )
-        self.emotion_head = nn.Linear(128, n_classes)
-
-        self.grl = GradientReversalLayer()
-        self.video_adversary = nn.Sequential(
-            nn.Linear(128, 64),
-            nn.SiLU(),
-            nn.Linear(64, n_videos),
-        )
-
-    def forward(self, x: torch.Tensor, alpha: float = 0.0):
-        h = self.encoder(x)
-        emo_logits = self.emotion_head(h)
-        self.grl.alpha = alpha
-        vid_logits = self.video_adversary(self.grl(h))
-        return emo_logits, vid_logits
 
 class EmotionMLP(nn.Module):
     """Perceptron multicouche régularisé pour la classification affective."""
@@ -1031,105 +947,6 @@ def evaluate_heterogeneous_ensemble(
         })
     return rows
 
-# DANN evaluate
-def evaluate_adversarial_split(
-    X: np.ndarray,
-    y: np.ndarray,
-    video_ids: np.ndarray,
-    groups: np.ndarray,
-    is_concordant: np.ndarray,
-    task_name: str,
-    split_name: str,
-    continuous_target: bool = False,
-    adv_weight: float = 0.2,
-    drop1: float = 0.45,
-    drop2: float = 0.35
-) -> dict:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    gkf = GroupKFold(n_splits=5)
-
-    if continuous_target:
-        valid_mask = ~np.isnan(y)
-        X, y, video_ids, groups, is_concordant = (
-            X[valid_mask], y[valid_mask], video_ids[valid_mask], groups[valid_mask], is_concordant[valid_mask]
-        )
-        oof_true = np.empty(len(y), dtype=int)
-        oof_pred = np.empty(len(y), dtype=int)
-        n_classes = 2
-    else:
-        classes, y_int = np.unique(y, return_inverse=True)
-        n_classes = len(classes)
-        oof_true = y_int
-        oof_pred = np.empty_like(y_int)
-
-    n_epochs = 25
-
-    for fold, (train_idx, test_idx) in enumerate(gkf.split(X, y, groups)):
-        scaler = StandardScaler()
-        X_tr = scaler.fit_transform(X[train_idx])
-        X_te = scaler.transform(X[test_idx])
-
-        if continuous_target:
-            thresh = np.median(y[train_idx])
-            y_tr_fold = (y[train_idx] >= thresh).astype(int)
-            oof_true[test_idx] = (y[test_idx] >= thresh).astype(int)
-        else:
-            y_tr_fold = y_int[train_idx]
-
-        # Encodage des vidéos présentes uniquement dans le train
-        _, vid_tr_int = np.unique(video_ids[train_idx], return_inverse=True)
-        n_train_videos = int(vid_tr_int.max()) + 1
-
-        torch.manual_seed(42 + fold)
-        model = DomainAdversarialEmotionMLP(X.shape[1], n_classes, n_train_videos, drop1=drop1, drop2=drop2).to(device)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-2)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=n_epochs)
-        crit_emo = nn.CrossEntropyLoss(label_smoothing=0.05)
-        crit_vid = nn.CrossEntropyLoss()
-
-        train_ds = TensorDataset(
-            torch.tensor(X_tr, dtype=torch.float32),
-            torch.tensor(y_tr_fold, dtype=torch.long),
-            torch.tensor(vid_tr_int, dtype=torch.long),
-        )
-        train_loader = DataLoader(train_ds, batch_size=256, shuffle=True)
-
-        model.train()
-        warmup_epochs = 8
-        for epoch in range(n_epochs):
-            # 1. Warmup sur les émotions seules, puis montée douce de la punition
-            if epoch < warmup_epochs:
-                alpha = 0.0
-            else:
-                p = float(epoch - warmup_epochs) / float(n_epochs - warmup_epochs)
-                alpha = adv_weight * (2.0 / (1.0 + np.exp(-10.0 * p)) - 1.0)
-
-            for bx, by, bv in train_loader:
-                bx, by, bv = bx.to(device), by.to(device), bv.to(device)
-                optimizer.zero_grad()
-                emo_logits, vid_logits = model(bx, alpha=alpha)
-                loss_emo = crit_emo(emo_logits, by)
-                # On n'applique la perte adversariale qu'après le warmup
-                loss = loss_emo + (crit_vid(vid_logits, bv) if alpha > 0.0 else 0.0)
-                loss.backward()
-                optimizer.step()
-            scheduler.step()
-
-        model.eval()
-        with torch.no_grad():
-            emo_logits, _ = model(torch.tensor(X_te, dtype=torch.float32, device=device), alpha=0.0)
-            oof_pred[test_idx] = emo_logits.argmax(dim=1).cpu().numpy()
-
-    return {
-        "task": task_name,
-        "split_strategy": split_name,
-        "n_trials": len(oof_true),
-        "accuracy_overall_pct": round(float(accuracy_score(oof_true, oof_pred)) * 100, 2),
-        "balanced_acc_overall_pct": round(float(balanced_accuracy_score(oof_true, oof_pred)) * 100, 2),
-        "accuracy_concordant_pct": round(float(accuracy_score(oof_true[is_concordant], oof_pred[is_concordant])) * 100, 2),
-        "accuracy_discordant_pct": round(float(accuracy_score(oof_true[~is_concordant], oof_pred[~is_concordant])) * 100, 2),
-    }
-
 def process(data_dir: Path, out_dir: Path) -> None:
     """Point d'entrée principal exécuté par le workflow HABS."""
     t0 = time.perf_counter()
@@ -1189,15 +1006,10 @@ def process(data_dir: Path, out_dir: Path) -> None:
 
     y_emotion = df_trials["final_emotion"].to_numpy()
     pids = df_trials["participant_id"].to_numpy()
-    y_valence_norm = normalize_ratings_per_subject(df_trials["rating_valence"].to_numpy(dtype=float), pids)
-    y_arousal_norm = normalize_ratings_per_subject(df_trials["rating_arousal"].to_numpy(dtype=float), pids)
     is_conc = df_trials["is_concordant"].to_numpy()
-    video_ids = df_trials["video"].to_numpy()
 
     tasks = [
         ("12_Emotions", y_emotion, False),
-        #("Valence_Binary_Norm", y_valence_norm, True),
-        #("Arousal_Binary_Norm", y_arousal_norm, True),
     ]
 
     print(
@@ -1218,15 +1030,7 @@ def process(data_dir: Path, out_dir: Path) -> None:
     splits = [
         ("Cross-Subject (Videos partagees)", df_trials["participant_id"].to_numpy()),
         ("Cross-Video (Videos inedites)", df_trials["video"].to_numpy()),
-        #("Cross-Theme (Themes inedits)", df_trials["video_theme"].to_numpy()),
     ]
-
-    adv_configs = [
-        ("MLP_Standard", 0.0),
-        #("DANN_Medium_0.15", 0.15),
-        #("DANN_Large_0.3", 0.3),
-    ]
-
 
     results = []
     for task_name, y_target, is_cont in tasks:
@@ -1249,9 +1053,6 @@ def process(data_dir: Path, out_dir: Path) -> None:
                 results.extend(res)
 
     results_df = pd.DataFrame(results)
-    # Réordonner les colonnes pour mettre 'modality' en premier
-    #cols = ["modality"] + [c for c in results_df.columns if c != "modality"]
-    #results_df = results_df[cols]
 
     print("\n--- RÉSULTATS COMPARATIFS PAR MODALITÉ ---", flush=True)
     print(results_df.to_string(index=False), flush=True)
